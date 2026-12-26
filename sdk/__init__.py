@@ -47,7 +47,7 @@ from .connection import (
     connect,
 )
 
-__version__ = "0.1.0-alpha.3"
+__version__ = "0.1.0-alpha.4"
 
 __all__ = [
     "__version__",
