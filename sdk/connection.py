@@ -28,6 +28,7 @@ import ssl
 import stat
 import threading
 import time
+from collections.abc import Mapping
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -185,6 +186,52 @@ class Connection:
             )
         return f"Connection(mode={self.mode!r}, base_url={self.base_url!r})"
 
+    def _open_transport(self, timeout: float) -> socket.socket:
+        """Open the verified transport socket within the bounded wait."""
+
+        deadline = time.monotonic() + timeout
+        raw: socket.socket | None = None
+        try:
+            try:
+                raw = _open_tcp(self._host, self._port, deadline)
+            except (TimeoutError, socket.timeout):
+                raise DaemonUnavailableFailure(
+                    f"the daemon at {self.base_url} is unavailable: it did not "
+                    f"accept a connection within {timeout:g} seconds"
+                ) from None
+            except OSError as exc:
+                raise DaemonUnavailableFailure(
+                    f"the daemon at {self.base_url} is unavailable: nothing "
+                    f"accepted a connection ({exc.__class__.__name__}); the "
+                    "library does not start a daemon"
+                ) from None
+            if self._scheme == "https":
+                assert self._ssl_context is not None
+                raw.settimeout(_remaining(deadline))
+                try:
+                    return self._ssl_context.wrap_socket(
+                        raw, server_hostname=self._host
+                    )
+                except (TimeoutError, socket.timeout):
+                    raise DaemonUnavailableFailure(
+                        f"the daemon at {self.base_url} is unavailable: the "
+                        "protected channel was not established within the "
+                        f"bounded wait of {timeout:g} seconds"
+                    ) from None
+                except (ssl.SSLError, OSError):
+                    raise DaemonUnavailableFailure(
+                        f"the daemon at {self.base_url} is unavailable: the "
+                        "protected channel could not be verified"
+                    ) from None
+            return raw
+        except BaseException:
+            if raw is not None:
+                try:
+                    raw.close()
+                except OSError:
+                    pass
+            raise
+
     def _post(
         self, path: str, body: bytes, *, api_version: str
     ) -> tuple[int, dict[str, str], bytes]:
@@ -195,42 +242,8 @@ class Connection:
         work.
         """
 
-        deadline = time.monotonic() + DEFAULT_TIMEOUT
-        raw: socket.socket | None = None
-        connection: socket.socket | None = None
+        connection = self._open_transport(DEFAULT_TIMEOUT)
         try:
-            try:
-                raw = _open_tcp(self._host, self._port, deadline)
-            except (TimeoutError, socket.timeout):
-                raise DaemonUnavailableFailure(
-                    f"the daemon at {self.base_url} is unavailable: it did not "
-                    f"accept a connection within {DEFAULT_TIMEOUT:g} seconds"
-                ) from None
-            except OSError as exc:
-                raise DaemonUnavailableFailure(
-                    f"the daemon at {self.base_url} is unavailable: nothing "
-                    f"accepted a connection ({exc.__class__.__name__}); the "
-                    "library does not start a daemon"
-                ) from None
-            connection = raw
-            if self._scheme == "https":
-                assert self._ssl_context is not None
-                raw.settimeout(_remaining(deadline))
-                try:
-                    connection = self._ssl_context.wrap_socket(
-                        raw, server_hostname=self._host
-                    )
-                except (TimeoutError, socket.timeout):
-                    raise DaemonUnavailableFailure(
-                        f"the daemon at {self.base_url} is unavailable: the "
-                        "protected channel was not established within the "
-                        f"bounded wait of {DEFAULT_TIMEOUT:g} seconds"
-                    ) from None
-                except (ssl.SSLError, OSError):
-                    raise DaemonUnavailableFailure(
-                        f"the daemon at {self.base_url} is unavailable: the "
-                        "protected channel could not be verified"
-                    ) from None
             try:
                 _send_post_request(
                     connection,
@@ -256,12 +269,70 @@ class Connection:
                 ) from None
             return status, headers, reply
         finally:
-            for sock in (connection, raw):
-                if sock is not None:
-                    try:
-                        sock.close()
-                    except OSError:
-                        pass
+            try:
+                connection.close()
+            except OSError:
+                pass
+
+    def _post_stream(
+        self, path: str, body: bytes, *, api_version: str
+    ) -> tuple[int, dict[str, str], "_HttpBodyReader"]:
+        """Send one JSON POST and return its reply body as an incremental reader.
+
+        Establishing the socket and receiving the reply head are bounded; once
+        the daemon answers, reading the running operation's body has no
+        deadline.
+        """
+
+        connection = self._open_transport(DEFAULT_TIMEOUT)
+        try:
+            head_deadline = time.monotonic() + DEFAULT_TIMEOUT
+            try:
+                _send_post_request(
+                    connection,
+                    self._host_header,
+                    path,
+                    {
+                        VERSION_HEADER: api_version,
+                        AUTHORIZATION_HEADER: self._authorization_header(),
+                    },
+                    body,
+                    head_deadline,
+                )
+                status, headers, leftover = _read_http_head(
+                    connection, head_deadline
+                )
+                reader = _HttpBodyReader(
+                    connection,
+                    headers,
+                    leftover,
+                    deadline=None,
+                    max_bytes=None,
+                )
+            except (TimeoutError, socket.timeout):
+                raise DaemonUnavailableFailure(
+                    f"the daemon at {self.base_url} is unavailable: it did not "
+                    "answer within the bounded wait of "
+                    f"{DEFAULT_TIMEOUT:g} seconds"
+                ) from None
+            except _BadReply:
+                raise DaemonUnavailableFailure(
+                    f"the daemon at {self.base_url} is unavailable: the "
+                    "listener does not answer as the daemon"
+                ) from None
+            except OSError as exc:
+                raise DaemonUnavailableFailure(
+                    f"the daemon at {self.base_url} is unavailable: the "
+                    f"request failed ({exc.__class__.__name__})"
+                ) from None
+            connection.settimeout(None)
+            return status, headers, reader
+        except BaseException:
+            try:
+                connection.close()
+            except OSError:
+                pass
+            raise
 
 
 def _redact(text: str, secrets: tuple[str, ...]) -> str:
@@ -563,6 +634,10 @@ class _BadReply(Exception):
     """The listener did not answer as the HTTP daemon contract requires."""
 
 
+class _BodyTruncated(Exception):
+    """The reply body ended before its HTTP framing completed."""
+
+
 def _remaining(deadline: float) -> float:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -622,7 +697,7 @@ def _recv(sock: socket.socket, deadline: float | None) -> bytes:
     return sock.recv(65536)
 
 
-def _read_http_response(
+def _read_http_head(
     sock: socket.socket, deadline: float | None
 ) -> tuple[int, dict[str, str], bytes]:
     buffer = bytearray()
@@ -650,32 +725,218 @@ def _read_http_response(
             continue
         name, value = line.split(":", 1)
         headers[name.strip().lower()] = value.strip()
-    body_length: int | None = None
-    if "content-length" in headers:
-        try:
-            body_length = int(headers["content-length"])
-        except ValueError:
-            raise _BadReply("the Content-Length is unreadable") from None
-        if body_length < 0 or body_length > MAX_BODY_BYTES:
-            raise _BadReply("the reply body size is not usable")
-    if body_length is not None:
-        while len(buffer) < body_length:
-            chunk = _recv(sock, deadline)
-            if not chunk:
-                break
-            buffer.extend(chunk)
-        body = bytes(buffer[:body_length])
-    else:
-        chunks = [bytes(buffer)]
-        buffer.clear()
+    return status, headers, bytes(buffer)
+
+
+class _HttpBodyReader:
+    """Read an HTTP reply body incrementally or in full.
+
+    Supports Content-Length, chunked transfer encoding and a body delimited by
+    the connection closing. Lines are exposed as soon as their newline arrives
+    so a running operation's output reaches the caller before the reply ends.
+    """
+
+    def __init__(
+        self,
+        sock: socket.socket,
+        headers: Mapping[str, str],
+        leftover: bytes,
+        *,
+        deadline: float | None,
+        max_bytes: int | None = None,
+    ) -> None:
+        self._sock = sock
+        self._deadline = deadline
+        self._max_bytes = max_bytes
+        self._closed = False
+        self._eof = False
+        self._buffer = bytearray()
+        self._raw = bytearray(leftover)
+        self._chunked = "chunked" in headers.get("transfer-encoding", "").lower()
+        self._remaining: int | None = None
+        self._chunk_state = "size"
+        self._chunk_remaining = 0
+        if not self._chunked:
+            self._raw.clear()
+            if "content-length" in headers:
+                try:
+                    length = int(headers["content-length"])
+                except ValueError:
+                    raise _BadReply("the Content-Length is unreadable") from None
+                if length < 0 or (
+                    max_bytes is not None and length > max_bytes
+                ):
+                    raise _BadReply("the reply body size is not usable")
+                already = leftover[:length]
+                self._buffer.extend(already)
+                self._remaining = length - len(already)
+            else:
+                self._remaining = None
+                self._buffer.extend(leftover)
+
+    def _receive(self) -> bool:
+        chunk = _recv(self._sock, self._deadline)
+        if not chunk:
+            self._eof = True
+            return False
+        if self._chunked:
+            self._raw.extend(chunk)
+        elif self._remaining is None:
+            self._buffer.extend(chunk)
+        elif self._remaining > 0:
+            part = chunk[: self._remaining]
+            self._remaining -= len(part)
+            self._buffer.extend(part)
+        return True
+
+    def _chunked_step(self) -> None:
+        if self._chunk_state == "size":
+            index = self._raw.find(b"\r\n")
+            if index < 0:
+                if not self._receive():
+                    raise _BodyTruncated()
+                return
+            line = bytes(self._raw[:index])
+            del self._raw[: index + 2]
+            token = line.split(b";", 1)[0].strip()
+            try:
+                size = int(token.decode("ascii"), 16)
+            except (UnicodeDecodeError, ValueError):
+                raise _BadReply("the reply chunk size is unreadable") from None
+            if size < 0:
+                raise _BadReply("the reply chunk size is unreadable")
+            if size == 0:
+                self._chunk_state = "trailer"
+            else:
+                self._chunk_remaining = size
+                self._chunk_state = "data"
+        elif self._chunk_state == "data":
+            if self._chunk_remaining == 0:
+                self._chunk_state = "data_crlf"
+                return
+            if not self._raw:
+                if not self._receive():
+                    raise _BodyTruncated()
+                return
+            take = min(len(self._raw), self._chunk_remaining)
+            self._buffer.extend(self._raw[:take])
+            del self._raw[:take]
+            self._chunk_remaining -= take
+            if self._chunk_remaining == 0:
+                self._chunk_state = "data_crlf"
+        elif self._chunk_state == "data_crlf":
+            if len(self._raw) < 2:
+                if not self._receive():
+                    raise _BodyTruncated()
+                return
+            if bytes(self._raw[:2]) != b"\r\n":
+                raise _BadReply("the reply chunk framing is malformed")
+            del self._raw[:2]
+            self._chunk_state = "size"
+        elif self._chunk_state == "trailer":
+            index = self._raw.find(b"\r\n")
+            if index < 0:
+                if not self._receive():
+                    raise _BodyTruncated()
+                return
+            line = bytes(self._raw[:index])
+            del self._raw[: index + 2]
+            if not line:
+                self._chunk_state = "done"
+
+    def _drain_chunked(self) -> None:
+        while self._chunk_state != "done":
+            self._chunked_step()
+
+    def read_line(self) -> tuple[bytes, bool] | None:
+        """Return the next line and whether it ended with a newline."""
+
+        if self._closed:
+            return None
         while True:
-            chunk = _recv(sock, deadline)
-            if not chunk:
+            index = self._buffer.find(b"\n")
+            if index >= 0:
+                line = bytes(self._buffer[:index])
+                del self._buffer[: index + 1]
+                if line.endswith(b"\r"):
+                    line = line[:-1]
+                return line, True
+            if self._chunked:
+                if self._chunk_state == "done":
+                    break
+                self._chunked_step()
+                continue
+            if self._remaining is not None and self._remaining == 0:
                 break
-            chunks.append(chunk)
-            if sum(len(part) for part in chunks) > MAX_BODY_BYTES:
-                raise _BadReply("the reply body is too large")
-        body = b"".join(chunks)
+            if self._eof:
+                break
+            self._receive()
+        if self._remaining is not None and self._remaining > 0 and self._eof:
+            raise _BodyTruncated()
+        if self._buffer:
+            line = bytes(self._buffer)
+            self._buffer.clear()
+            return line, False
+        return None
+
+    def read_all(self, limit: int | None = None) -> bytes:
+        """Read the complete body, optionally capped at ``limit`` bytes."""
+
+        cap = self._max_bytes if limit is None else limit
+        if self._max_bytes is not None and cap is not None:
+            cap = min(cap, self._max_bytes)
+        out = bytearray()
+        while True:
+            if self._buffer:
+                out.extend(self._buffer)
+                self._buffer.clear()
+                if cap is not None and len(out) > cap:
+                    raise _BadReply("the reply body is too large")
+            if self._chunked:
+                if self._chunk_state == "done":
+                    break
+                self._chunked_step()
+                continue
+            if self._remaining is not None:
+                if self._remaining == 0 or self._eof:
+                    break
+            elif self._eof:
+                break
+            self._receive()
+        if self._buffer:
+            out.extend(self._buffer)
+            self._buffer.clear()
+        if cap is not None and len(out) > cap:
+            raise _BadReply("the reply body is too large")
+        return bytes(out)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+
+def _read_http_response(
+    sock: socket.socket, deadline: float | None
+) -> tuple[int, dict[str, str], bytes]:
+    status, headers, leftover = _read_http_head(sock, deadline)
+    reader = _HttpBodyReader(
+        sock,
+        headers,
+        leftover,
+        deadline=deadline,
+        max_bytes=MAX_BODY_BYTES,
+    )
+    try:
+        body = reader.read_all()
+    except _BodyTruncated:
+        raise _BadReply(
+            "the reply body ended before its framing completed"
+        ) from None
     return status, headers, body
 
 

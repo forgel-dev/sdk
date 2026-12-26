@@ -24,7 +24,14 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from .connection import API_VERSION, Connection, DaemonUnavailableFailure
+from .connection import (
+    API_VERSION,
+    MAX_BODY_BYTES,
+    Connection,
+    DaemonUnavailableFailure,
+    _BadReply,
+    _BodyTruncated,
+)
 
 SUPPORTED_API_VERSIONS = (API_VERSION,)
 COMMON_RESULT_FIELDS = ("ok", "kind", "text", "error")
@@ -273,6 +280,12 @@ class OperationFailedError(OperationError):
     code = "operation_failed"
 
 
+class StreamInterruptedError(OperationError):
+    """The stream ended before the operation reported its terminal outcome."""
+
+    code = "stream_interrupted"
+
+
 class OperationInterruptedError(OperationError):
     """The request ended because a client interrupted it."""
 
@@ -444,6 +457,217 @@ class OperationResult(Mapping[str, Any]):
         )
 
 
+@dataclass(frozen=True)
+class OutputPiece:
+    """One output piece of a running operation.
+
+    ``channel`` is ``"stdout"`` for normal output or ``"stderr"`` for error
+    output. ``text`` is the piece's textual content unchanged. ``progress``
+    carries the daemon's structured progress record when the piece has one, and
+    is ``None`` otherwise. ``live`` is true for text the daemon streamed as it
+    was written and false for a piece delivered whole.
+    """
+
+    channel: str
+    text: str
+    live: bool = False
+    progress: Mapping[str, Any] | None = None
+
+
+def _live_flag(frame: Mapping[str, Any]) -> bool:
+    for name in ("live", "streamed", "partial", "chunk"):
+        value = frame.get(name)
+        if isinstance(value, bool):
+            return value
+    value = frame.get("final")
+    if isinstance(value, bool):
+        return not value
+    return False
+
+
+def _output_piece(operation: str, frame: Mapping[str, Any]) -> OutputPiece:
+    channel = frame.get("stream")
+    if not isinstance(channel, str) or channel not in ("stdout", "stderr"):
+        raise _malformed_reply(
+            operation, "an output frame carries no usable output channel"
+        )
+    raw_data = frame.get("data")
+    progress: dict[str, Any] | None = None
+    candidate = frame.get("progress")
+    if isinstance(raw_data, Mapping):
+        progress = dict(raw_data)
+        textual = raw_data.get("text")
+        text = (
+            textual
+            if isinstance(textual, str)
+            else json.dumps(dict(raw_data), ensure_ascii=False)
+        )
+    elif isinstance(raw_data, str):
+        text = raw_data
+        if isinstance(candidate, Mapping):
+            progress = dict(candidate)
+    else:
+        if raw_data is None:
+            text = ""
+        elif isinstance(raw_data, (list, int, float, bool)):
+            text = json.dumps(raw_data, ensure_ascii=False)
+        else:
+            text = str(raw_data)
+        if isinstance(candidate, Mapping):
+            progress = dict(candidate)
+    return OutputPiece(
+        channel=channel,
+        text=text,
+        live=_live_flag(frame),
+        progress=progress,
+    )
+
+
+class OperationStream:
+    """Incrementally delivers one running operation's output and its outcome.
+
+    Iteration yields :class:`OutputPiece` items as the daemon produces them and
+    ends with the single :class:`OperationResult` of a successful operation. A
+    failed operation raises its structured :class:`OperationError` instead. The
+    stream is a context manager; leaving it or calling :meth:`close` releases
+    the connection at once without waiting for the operation to finish.
+    """
+
+    def __init__(
+        self,
+        connection: Connection,
+        operation: str,
+        status: int,
+        reader: Any,
+        carried: Any,
+    ) -> None:
+        self.connection = connection
+        self.operation_name = operation
+        self._operation = operation
+        self._status = status
+        self._reader = reader
+        self._carried = carried
+        self._closed = False
+
+    def __iter__(self) -> "OperationStream":
+        return self
+
+    def _interrupted(self) -> StreamInterruptedError:
+        return StreamInterruptedError(
+            f"the stream of operation '{self._operation}' ended unexpectedly "
+            "before the operation reported its terminal outcome",
+            operation=self._operation,
+        )
+
+    def __next__(self) -> OutputPiece | OperationResult:
+        if self._closed:
+            raise StopIteration
+        if self._status != 200:
+            try:
+                body = self._reader.read_all(limit=MAX_BODY_BYTES)
+                result = _interpret_response(
+                    self.connection,
+                    self._operation,
+                    self._status,
+                    body,
+                    self._carried,
+                )
+            except (OSError, _BadReply, _BodyTruncated):
+                self.close()
+                raise self._interrupted() from None
+            except BaseException:
+                self.close()
+                raise
+            self.close()
+            return result
+        while True:
+            try:
+                item = self._reader.read_line()
+            except (OSError, _BadReply, _BodyTruncated):
+                self.close()
+                raise self._interrupted() from None
+            if item is None:
+                self.close()
+                raise self._interrupted()
+            line, complete = item
+            if not line.strip():
+                continue
+            try:
+                text = line.decode("utf-8")
+            except UnicodeDecodeError:
+                self.close()
+                if not complete:
+                    raise self._interrupted() from None
+                raise _malformed_reply(
+                    self._operation, "a reply frame is not UTF-8 text"
+                ) from None
+            try:
+                frame = json.loads(text)
+            except ValueError:
+                self.close()
+                if not complete:
+                    raise self._interrupted() from None
+                raise _malformed_reply(
+                    self._operation, "a reply frame is not JSON"
+                ) from None
+            if not isinstance(frame, dict):
+                self.close()
+                if not complete:
+                    raise self._interrupted() from None
+                raise _malformed_reply(
+                    self._operation, "a reply frame is not a JSON object"
+                )
+            try:
+                _check_reply_version(self._operation, frame, self._carried)
+                frame_type = frame.get("type")
+                if (
+                    frame_type == "error"
+                    and frame.get("ok") is False
+                    and isinstance(frame.get("error"), dict)
+                ):
+                    raise _error_from_payload(
+                        self._operation,
+                        frame["error"],
+                        self._carried,
+                        frame=frame,
+                    )
+                if frame_type == "result":
+                    result = _result_from_frame(
+                        self._operation, frame, self._carried
+                    )
+                    self.close()
+                    return result
+                if frame_type == "output":
+                    return _output_piece(self._operation, frame)
+            except BaseException:
+                self.close()
+                raise
+
+    def close(self) -> None:
+        """Stop reading and release the stream's connection at once."""
+
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._reader.close()
+        except OSError:
+            pass
+
+    def __enter__(self) -> "OperationStream":
+        return self
+
+    def __exit__(self, *_exc_info: Any) -> bool:
+        self.close()
+        return False
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
 def _matches(kind: str, value: Any) -> bool:
     if kind == "string":
         return isinstance(value, str)
@@ -522,7 +746,9 @@ def _malformed_reply(operation: str, detail: str) -> OperationError:
     )
 
 
-def _check_reply_version(operation: str, reply: Mapping[str, Any]) -> None:
+def _check_reply_version(
+    operation: str, reply: Mapping[str, Any], carried: Any = API_VERSION
+) -> None:
     reported = reply.get("api_version", _MISSING)
     if (
         not isinstance(reported, bool)
@@ -535,8 +761,8 @@ def _check_reply_version(operation: str, reply: Mapping[str, Any]) -> None:
     else:
         supported_versions = (reported,)
     raise VersionMismatchError(
-        _incompatibility_text(API_VERSION, supported_versions),
-        client_version=API_VERSION,
+        _incompatibility_text(carried, supported_versions),
+        client_version=carried,
         supported_versions=supported_versions,
         operation=operation,
     )
@@ -663,7 +889,7 @@ def _interpret_response(
         frames = _parse_ndjson(operation, body)
         terminal: dict[str, Any] | None = None
         for frame in frames:
-            _check_reply_version(operation, frame)
+            _check_reply_version(operation, frame, carried)
             if (
                 frame.get("type") == "error"
                 and frame.get("ok") is False
@@ -685,7 +911,7 @@ def _interpret_response(
             f"the daemon at {connection.base_url} is unavailable: the "
             f"listener answered with HTTP status {status} and not as the daemon"
         )
-    _check_reply_version(operation, payload)
+    _check_reply_version(operation, payload, carried)
     if (
         payload.get("type") == "error"
         and payload.get("ok") is False
@@ -702,13 +928,11 @@ def _interpret_response(
     )
 
 
-def _invoke(
-    connection: Connection,
+def _prepare_invocation(
     operation: str,
     params: Mapping[str, Any] | None,
-    *,
     api_version: Any,
-) -> OperationResult:
+) -> tuple[Any, bytes]:
     spec = OPERATIONS.get(operation)
     if spec is None:
         raise UnsupportedOperationError(
@@ -721,12 +945,39 @@ def _invoke(
     )
     carried = _carried_version(api_version)
     body = json.dumps({"params": supplied}, ensure_ascii=False).encode("utf-8")
+    return carried, body
+
+
+def _invoke(
+    connection: Connection,
+    operation: str,
+    params: Mapping[str, Any] | None,
+    *,
+    api_version: Any,
+) -> OperationResult:
+    carried, body = _prepare_invocation(operation, params, api_version)
     status, _headers, reply = connection._post(
         f"/v1/operations/{operation}",
         body,
         api_version=str(carried),
     )
     return _interpret_response(connection, operation, status, reply, carried)
+
+
+def _stream(
+    connection: Connection,
+    operation: str,
+    params: Mapping[str, Any] | None,
+    *,
+    api_version: Any,
+) -> OperationStream:
+    carried, body = _prepare_invocation(operation, params, api_version)
+    status, _headers, reader = connection._post_stream(
+        f"/v1/operations/{operation}",
+        body,
+        api_version=str(carried),
+    )
+    return OperationStream(connection, operation, status, reader, carried)
 
 
 def _collect(**values: Any) -> dict[str, Any]:
@@ -757,6 +1008,19 @@ class Client:
         """Invoke the named documented operation with the supplied parameters."""
 
         return _invoke(self.connection, operation, params, api_version=api_version)
+
+    def stream(
+        self,
+        operation: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        api_version: Any = None,
+    ) -> OperationStream:
+        """Invoke the named operation and stream its output and terminal outcome."""
+
+        return _stream(
+            self.connection, operation, params, api_version=api_version
+        )
 
     def say(
         self,
@@ -1041,7 +1305,10 @@ __all__ = [
     "OperationFailedError",
     "OperationInterruptedError",
     "OperationResult",
+    "OperationStream",
+    "OutputPiece",
     "Parameter",
+    "StreamInterruptedError",
     "RemoteAccessDisabledError",
     "UnauthorizedError",
     "UnsupportedOperationError",
