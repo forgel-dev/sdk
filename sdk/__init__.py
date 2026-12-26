@@ -56,7 +56,7 @@ from .connection import (
     connect,
 )
 
-__version__ = "0.1.0-alpha.8"
+__version__ = "0.1.0-alpha.9"
 __version__ = _normalize_version(__version__)
 
 __all__ = [
