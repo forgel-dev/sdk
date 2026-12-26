@@ -1,0 +1,10 @@
+[project]
+name = "sdk"
+version = "0.0.0"
+description = "Thin Python client library (SDK) for the Forgel daemon HTTP REST API contract"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.forgel]
+test-command = "python3 -m unittest discover -s tests -t . -v"
