@@ -3,14 +3,18 @@
 The daemon's published contract exposes a live work-event subscription as an
 NDJSON response on the event endpoint. The subscription is scoped to one named
 project or covers every project. Every accepted subscription opens with the
-daemon's acknowledgement frame, then a snapshot frame carrying the current
-state of each project in scope (its active work, its tasks and its releases),
-then event frames in the order the daemon sent them. Every frame carries the
-protocol version the reply speaks.
+daemon's acknowledgement frame, then one snapshot event per project in scope
+(an ``event`` frame whose ``event`` field is ``snapshot`` and which carries the
+project's active work, its tasks and its releases), then event frames whose
+``event`` field names the work-event kind, with the attribution at frame top
+level. Every frame carries the protocol version the reply speaks.
 
-The library presents the acknowledgement, the snapshot and each event as
-structured values in that order. Events reach the caller as they arrive while
-the subscription stays open, without buffering the stream until it ends.
+The library presents the acknowledgement, each project's snapshot and each
+event as structured values in that order. Events reach the caller as they
+arrive while the subscription stays open, without buffering the stream until
+it ends. A subscription refusal, including one the daemon reports inside the
+open stream, ends the feed with a structured failure that keeps the daemon's
+own failure code and message.
 
 When an accepted subscription loses its connection — the daemon closes the
 stream, the connection breaks, or the stream ends while the user has not
@@ -34,7 +38,6 @@ from urllib.parse import urlencode
 
 from .client import (
     InvalidParametersError,
-    OperationError,
     StreamInterruptedError,
     _carried_version,
     _check_reply_version,
@@ -55,8 +58,9 @@ EVENTS_OPERATION = "events"
 RECONNECT_WAIT = 0.2
 
 _ACK_FRAME = "subscribed"
-_SNAPSHOT_FRAME = "snapshot"
 _EVENT_FRAME = "event"
+_SNAPSHOT_KIND = "snapshot"
+_REFUSAL_FRAMES = ("error", "result")
 
 
 class _FieldMapping(Mapping[str, Any]):
@@ -112,7 +116,14 @@ class SubscriptionAcknowledgement(_FieldMapping):
 
 
 class ProjectState(_FieldMapping):
-    """The current state of one project in scope of a subscription."""
+    """The current state of one project in scope of a subscription.
+
+    The state arrives as the daemon's snapshot event for that project, before
+    any further event of the subscription. ``project`` names the project,
+    ``work`` holds its active work and ``tasks`` and ``releases`` hold its
+    tasks and its releases. Every other field the daemon sent with the
+    snapshot stays available through mapping access and :meth:`to_dict`.
+    """
 
     def __init__(self, fields: Mapping[str, Any]) -> None:
         self._fields = dict(fields)
@@ -123,8 +134,8 @@ class ProjectState(_FieldMapping):
         return value if isinstance(value, str) else ""
 
     @property
-    def active(self) -> Any:
-        return self._fields.get("active")
+    def work(self) -> Any:
+        return self._fields.get("work")
 
     @property
     def tasks(self) -> Any:
@@ -143,33 +154,6 @@ class ProjectState(_FieldMapping):
         )
 
 
-class WorkEventSnapshot(_FieldMapping):
-    """The current state of every project in scope of one subscription.
-
-    ``projects`` holds one :class:`ProjectState` per project in scope. The
-    snapshot arrives before any further event of that subscription and is
-    fresh for every new subscription.
-    """
-
-    def __init__(
-        self, projects: list[ProjectState], fields: Mapping[str, Any]
-    ) -> None:
-        self.projects = tuple(projects)
-        self._fields = dict(fields)
-
-    def project(self, name: str) -> ProjectState | None:
-        for state in self.projects:
-            if state.project == name:
-                return state
-        return None
-
-    def __repr__(self) -> str:
-        return (
-            f"WorkEventSnapshot(projects={self.projects!r}, "
-            f"fields={self._fields!r})"
-        )
-
-
 class WorkEvent(_FieldMapping):
     """One work event delivered by the live stream.
 
@@ -184,7 +168,7 @@ class WorkEvent(_FieldMapping):
 
     @property
     def kind(self) -> str:
-        value = self._fields.get("kind")
+        value = self._fields.get("event")
         return value if isinstance(value, str) else ""
 
     @property
@@ -215,53 +199,34 @@ def _project_scoped_path(project: str | None) -> str:
 
 def _snapshot_from_frame(
     operation: str, frame: Mapping[str, Any]
-) -> WorkEventSnapshot:
-    if "projects" in frame:
-        raw_projects = frame.get("projects")
-        if not isinstance(raw_projects, list):
-            raise _malformed_reply(
-                operation, "a snapshot frame carries no list of projects"
-            )
-        entries = raw_projects
-    else:
-        entries = [frame]
-    states: list[ProjectState] = []
-    for entry in entries:
-        if not isinstance(entry, dict):
-            raise _malformed_reply(
-                operation, "a snapshot entry is not a project state object"
-            )
-        name = entry.get("project")
-        if not isinstance(name, str) or not name:
-            raise _malformed_reply(
-                operation, "a snapshot entry carries no project name"
-            )
-        states.append(ProjectState(entry))
-    return WorkEventSnapshot(states, frame)
+) -> ProjectState:
+    name = frame.get("project")
+    if not isinstance(name, str) or not name:
+        raise _malformed_reply(
+            operation, "a snapshot event carries no project name"
+        )
+    return ProjectState(frame)
 
 
 def _event_from_frame(
     operation: str, frame: Mapping[str, Any]
 ) -> WorkEvent:
-    payload = frame.get("event")
-    if not isinstance(payload, dict):
-        raise _malformed_reply(operation, "an event frame carries no event object")
-    kind = payload.get("kind")
+    kind = frame.get("event")
     if not isinstance(kind, str) or not kind:
-        raise _malformed_reply(operation, "an event carries no kind")
-    return WorkEvent(payload)
+        raise _malformed_reply(operation, "an event frame carries no event kind")
+    return WorkEvent(frame)
 
 
 class WorkEventStream:
     """The daemon's live work-event feed as an iterator of structured values.
 
-    Iteration yields a :class:`SubscriptionAcknowledgement`, then a
-    :class:`WorkEventSnapshot`, then each :class:`WorkEvent` as it arrives.
-    When an accepted subscription is lost the stream opens a fresh
-    subscription after a bounded wait and again yields its acknowledgement and
-    a fresh snapshot before further events. :meth:`stop` (also :meth:`close`)
-    ends the stream promptly from the consumer or from another thread and
-    releases the open connection.
+    Iteration yields a :class:`SubscriptionAcknowledgement`, then one
+    :class:`ProjectState` for each project in scope, then each
+    :class:`WorkEvent` as it arrives. When an accepted subscription is lost the
+    stream opens a fresh subscription after a bounded wait and again yields its
+    acknowledgement and a fresh state of every project in scope before further
+    events. :meth:`stop` (also :meth:`close`) ends the stream promptly from the
+    consumer or from another thread and releases the open connection.
     """
 
     def __init__(
@@ -389,7 +354,7 @@ class WorkEventStream:
         )
 
     def _read_item(self) -> (
-        SubscriptionAcknowledgement | WorkEventSnapshot | WorkEvent | None
+        SubscriptionAcknowledgement | ProjectState | WorkEvent | None
     ):
         reader = self._reader
         if reader is None:
@@ -424,11 +389,17 @@ class WorkEventStream:
                 )
             _check_reply_version(EVENTS_OPERATION, frame, self._carried)
             frame_type = frame.get("type")
-            if frame_type == "error":
+            if frame_type in _REFUSAL_FRAMES:
                 error = frame.get("error")
                 if frame.get("ok") is False and isinstance(error, dict):
                     raise _error_from_payload(
                         EVENTS_OPERATION, error, self._carried, frame=frame
+                    )
+                if frame_type == "result":
+                    raise _malformed_reply(
+                        EVENTS_OPERATION,
+                        "a result frame on the work-event stream carries no "
+                        "failure",
                     )
                 raise _malformed_reply(
                     EVENTS_OPERATION, "a failure frame carries no error object"
@@ -442,11 +413,16 @@ class WorkEventStream:
                     )
                 self._acknowledged = True
                 return SubscriptionAcknowledgement(self.project, frame)
-            if frame_type == _SNAPSHOT_FRAME:
-                snapshot = _snapshot_from_frame(EVENTS_OPERATION, frame)
-                self._snapshot_seen = True
-                return snapshot
             if frame_type == _EVENT_FRAME:
+                kind = frame.get("event")
+                if not isinstance(kind, str) or not kind:
+                    raise _malformed_reply(
+                        EVENTS_OPERATION, "an event frame carries no event kind"
+                    )
+                if kind == _SNAPSHOT_KIND:
+                    snapshot = _snapshot_from_frame(EVENTS_OPERATION, frame)
+                    self._snapshot_seen = True
+                    return snapshot
                 if not self._snapshot_seen:
                     raise _malformed_reply(
                         EVENTS_OPERATION,
@@ -469,7 +445,7 @@ class WorkEventStream:
         self._acknowledged = False
         self._snapshot_seen = False
 
-    def __next__(self) -> SubscriptionAcknowledgement | WorkEventSnapshot | WorkEvent:
+    def __next__(self) -> SubscriptionAcknowledgement | ProjectState | WorkEvent:
         while True:
             if self._stop.is_set():
                 self._terminate()
@@ -515,6 +491,5 @@ __all__ = [
     "ProjectState",
     "SubscriptionAcknowledgement",
     "WorkEvent",
-    "WorkEventSnapshot",
     "WorkEventStream",
 ]

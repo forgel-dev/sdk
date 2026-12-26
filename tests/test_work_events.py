@@ -2,13 +2,15 @@
 
 Each peer is a plain standard-library socket server speaking the published
 daemon API contract: the handshake and the live work-event endpoint whose reply
-is an NDJSON stream of acknowledgement, snapshot and event frames. No engine
-component is needed, and the expected surface is stated here from the contract.
+is an NDJSON stream of `subscribed`, `event` and refusal `result` frames. The
+snapshot of a project is an `event` frame whose `event` field is `snapshot`
+and which carries `work`, `tasks` and `releases` plus the attribution fields;
+every ordinary event carries its kind in `event` with the attribution at frame
+level. No engine component is needed.
 """
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import math
@@ -71,6 +73,23 @@ def _error_payload(
     }
 
 
+def _result_error_frame(
+    code: str, message: str, *, api_version: int = 1, **details: object
+) -> dict:
+    """A contract-shaped refusal delivered inside the accepted stream."""
+
+    error: dict = {"code": code, "message": message}
+    error.update(details)
+    return {
+        "api_version": api_version,
+        "type": "result",
+        "operation": "events",
+        "ok": False,
+        "exit_code": 1,
+        "error": error,
+    }
+
+
 class _StreamReply:
     """Send an HTTP NDJSON response incrementally."""
 
@@ -110,51 +129,78 @@ def _ack_frame(project: str | None = None) -> dict:
     return frame
 
 
-def _project_state(
-    name: str, *, task: str = "task-1", stage: str = "build"
+def _snapshot_frame(
+    project: str,
+    *,
+    work: dict | None = None,
+    tasks: list | None = None,
+    releases: list | None = None,
+    release: str | None = "r1",
+    task: str | None = None,
+    stage: str | None = None,
 ) -> dict:
-    return {
-        "project": name,
-        "active": {"task": task, "stage": stage},
-        "tasks": [
-            {"id": task, "title": f"Task for {name}", "status": "running"}
-        ],
-        "releases": [
-            {"version": "0.1.0", "status": "running", "name": "release"}
-        ],
+    """A contract-shaped snapshot event for one project in scope.
+
+    The daemon delivers the snapshot as an `event` frame whose `event` field
+    is the string `snapshot`, carrying the project's active work, its tasks
+    and its releases with the attribution at frame level.
+    """
+
+    active = work if work is not None else {
+        "task": task or "task-1",
+        "stage": stage or "build",
+        "status": "running",
     }
-
-
-def _snapshot_frame(*projects: dict) -> dict:
     return {
         "api_version": 1,
-        "type": "snapshot",
-        "projects": list(projects),
+        "type": "event",
+        "event": "snapshot",
+        "project": project,
+        "release": release,
+        "task": task,
+        "stage": stage,
+        "work": active,
+        "tasks": tasks
+        if tasks is not None
+        else [
+            {
+                "id": task or "task-1",
+                "title": f"Task for {project}",
+                "status": "running",
+            }
+        ],
+        "releases": releases
+        if releases is not None
+        else [{"version": "0.1.0", "status": "running", "name": "release"}],
     }
 
 
-def _event_payload(
-    kind: str = "action",
+def _event_frame(
+    kind: str,
     *,
     project: str = "alpha",
-    release: str = "r1",
-    task: str = "t1",
-    stage: str = "build",
+    release: str | None = "r1",
+    task: str | None = "t1",
+    stage: str | None = "build",
     **extra: object,
 ) -> dict:
-    payload: dict = {
-        "kind": kind,
+    """A contract-shaped work-event frame with attribution at frame level.
+
+    The event kind is the daemon's own string; the peer sends representative
+    kinds here and the library preserves whatever kind the daemon sends.
+    """
+
+    frame: dict = {
+        "api_version": 1,
+        "type": "event",
+        "event": kind,
         "project": project,
         "release": release,
         "task": task,
         "stage": stage,
     }
-    payload.update(extra)
-    return payload
-
-
-def _event_frame(payload: dict) -> dict:
-    return {"api_version": 1, "type": "event", "event": payload}
+    frame.update(extra)
+    return frame
 
 
 def _wait_for_close(
@@ -279,24 +325,6 @@ class _Server:
         self._thread.join(2.0)
 
 
-@contextlib.contextmanager
-def _environment(**changes: str | None):
-    previous = {name: os.environ.get(name) for name in changes}
-    for name, value in changes.items():
-        if value is None:
-            os.environ.pop(name, None)
-        else:
-            os.environ[name] = value
-    try:
-        yield
-    finally:
-        for name, value in previous.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
-
-
 class _WorkEventsFixture:
     def make_root(self) -> pathlib.Path:
         directory = tempfile.TemporaryDirectory(prefix="sdk-events-")
@@ -347,25 +375,21 @@ class WorkEventStreamTests(_WorkEventsFixture, unittest.TestCase):
     def test_opening_scoped_stream_presents_ack_first_and_scoped_query(self) -> None:
         frames = [
             _ack_frame("alpha"),
-            _snapshot_frame(_project_state("alpha")),
+            _snapshot_frame("alpha", task="task-1", stage="build"),
             _event_frame(
-                _event_payload(
-                    "action",
-                    project="alpha",
-                    text="running tests",
-                    action="run-tests",
-                    extra={"nested": [1, 2]},
-                )
+                "model_action",
+                project="alpha",
+                text="running tests",
+                action="run-tests",
+                extra={"nested": [1, 2]},
             ),
             _event_frame(
-                _event_payload(
-                    "task-status",
-                    project="alpha",
-                    release="r2",
-                    task="t2",
-                    stage="review",
-                    text="review passed",
-                )
+                "task_status",
+                project="alpha",
+                release="r2",
+                task="t2",
+                stage="review",
+                text="review passed",
             ),
         ]
 
@@ -397,9 +421,11 @@ class WorkEventStreamTests(_WorkEventsFixture, unittest.TestCase):
         self.assertIsInstance(acknowledgement, sdk.SubscriptionAcknowledgement)
         self.assertEqual(acknowledgement.project, "alpha")
         self.assertFalse(acknowledgement.all_projects)
-        self.assertIsInstance(snapshot, sdk.WorkEventSnapshot)
+        self.assertEqual(acknowledgement["type"], "subscribed")
+        self.assertIsInstance(snapshot, sdk.ProjectState)
+        self.assertEqual(snapshot.project, "alpha")
         self.assertIsInstance(first, sdk.WorkEvent)
-        self.assertEqual(first.kind, "action")
+        self.assertEqual(first.kind, "model_action")
         self.assertEqual(first.project, "alpha")
         self.assertEqual(first.release, "r1")
         self.assertEqual(first.task, "t1")
@@ -409,7 +435,8 @@ class WorkEventStreamTests(_WorkEventsFixture, unittest.TestCase):
         self.assertEqual(first["action"], "run-tests")
         self.assertEqual(first["extra"], {"nested": [1, 2]})
         self.assertEqual(first.to_dict()["text"], "running tests")
-        self.assertEqual(second.kind, "task-status")
+        self.assertEqual(first.to_dict()["event"], "model_action")
+        self.assertEqual(second.kind, "task_status")
         self.assertEqual(second.release, "r2")
         self.assertEqual(second.task, "t2")
         self.assertEqual(second.stage, "review")
@@ -417,12 +444,10 @@ class WorkEventStreamTests(_WorkEventsFixture, unittest.TestCase):
     def test_unscoped_stream_covers_every_project_and_keeps_attribution(self) -> None:
         frames = [
             _ack_frame(),
-            _snapshot_frame(
-                _project_state("alpha", task="alpha-task"),
-                _project_state("beta", task="beta-task"),
-            ),
-            _event_frame(_event_payload("action", project="alpha")),
-            _event_frame(_event_payload("action", project="beta")),
+            _snapshot_frame("alpha", task="alpha-task"),
+            _snapshot_frame("beta", task="beta-task"),
+            _event_frame("model_action", project="alpha"),
+            _event_frame("runtime_action", project="beta"),
         ]
 
         def handler(request: dict, connection: socket.socket) -> None:
@@ -434,17 +459,30 @@ class WorkEventStreamTests(_WorkEventsFixture, unittest.TestCase):
 
         server, client, _home = self.make_local_client(handler)
         with client.work_events() as stream:
-            items = [next(stream) for _ in range(4)]
+            items = [next(stream) for _ in range(5)]
         requests = server.event_requests()
         self.assertEqual(len(requests), 1)
         self.assertNotIn("project", requests[0]["query"])
-        acknowledgement, snapshot, alpha_event, beta_event = items
+        (
+            acknowledgement,
+            alpha_state,
+            beta_state,
+            alpha_event,
+            beta_event,
+        ) = items
         self.assertIsNone(acknowledgement.project)
         self.assertTrue(acknowledgement.all_projects)
         self.assertEqual(
-            [state.project for state in snapshot.projects], ["alpha", "beta"]
+            [alpha_state.project, beta_state.project], ["alpha", "beta"]
         )
-        self.assertEqual([event.project for event in (alpha_event, beta_event)], ["alpha", "beta"])
+        self.assertEqual(
+            [event.project for event in (alpha_event, beta_event)],
+            ["alpha", "beta"],
+        )
+        self.assertEqual(
+            [event.kind for event in (alpha_event, beta_event)],
+            ["model_action", "runtime_action"],
+        )
 
     def test_each_event_reaches_the_user_before_the_next_is_sent(self) -> None:
         allow_next = threading.Event()
@@ -453,21 +491,21 @@ class WorkEventStreamTests(_WorkEventsFixture, unittest.TestCase):
             reply = _StreamReply(connection)
             reply.start()
             reply.send_frame(_ack_frame("alpha"))
-            reply.send_frame(_snapshot_frame(_project_state("alpha")))
+            reply.send_frame(_snapshot_frame("alpha"))
             reply.send_frame(
-                _event_frame(_event_payload("action", seq=1))
+                _event_frame("model_action", project="alpha", seq=1)
             )
             if not allow_next.wait(5.0):
                 return
             reply.send_frame(
-                _event_frame(_event_payload("action", seq=2))
+                _event_frame("model_action", project="alpha", seq=2)
             )
             reply.end()
 
         _server, client, _home = self.make_local_client(handler)
         with client.work_events(project="alpha") as stream:
             self.assertIsInstance(next(stream), sdk.SubscriptionAcknowledgement)
-            self.assertIsInstance(next(stream), sdk.WorkEventSnapshot)
+            self.assertIsInstance(next(stream), sdk.ProjectState)
             first = next(stream)
             self.assertIsInstance(first, sdk.WorkEvent)
             self.assertEqual(first["seq"], 1)
@@ -478,13 +516,18 @@ class WorkEventStreamTests(_WorkEventsFixture, unittest.TestCase):
 
     def test_events_arrive_in_order_without_drop_reorder_or_merge(self) -> None:
         sent = [
-            _event_payload("action", seq=index, detail=f"item-{index}")
+            _event_frame(
+                "model_action",
+                project="alpha",
+                seq=index,
+                detail=f"item-{index}",
+            )
             for index in range(1, 21)
         ]
         frames = [
             _ack_frame("alpha"),
-            _snapshot_frame(_project_state("alpha")),
-            *(_event_frame(payload) for payload in sent),
+            _snapshot_frame("alpha"),
+            *sent,
         ]
 
         def handler(request: dict, connection: socket.socket) -> None:
@@ -497,21 +540,29 @@ class WorkEventStreamTests(_WorkEventsFixture, unittest.TestCase):
         _server, client, _home = self.make_local_client(handler)
         with client.work_events(project="alpha") as stream:
             self.assertIsInstance(next(stream), sdk.SubscriptionAcknowledgement)
-            self.assertIsInstance(next(stream), sdk.WorkEventSnapshot)
+            self.assertIsInstance(next(stream), sdk.ProjectState)
             received = [next(stream) for _ in range(len(sent))]
         self.assertEqual(
             [event["seq"] for event in received],
-            [payload["seq"] for payload in sent],
+            [frame["seq"] for frame in sent],
         )
         self.assertEqual(
             [event["detail"] for event in received],
-            [payload["detail"] for payload in sent],
+            [frame["detail"] for frame in sent],
         )
 
-    def test_snapshot_exposes_active_tasks_and_releases_structurally(self) -> None:
-        state = _project_state("alpha", task="task-7", stage="review")
-        state["tasks"].append(
-            {"id": "task-8", "title": "Second", "status": "queued"}
+    def test_snapshot_exposes_work_tasks_and_releases_structurally(self) -> None:
+        state = _snapshot_frame(
+            "alpha",
+            work={"task": "task-7", "stage": "review", "status": "running"},
+            tasks=[
+                {"id": "task-7", "title": "Active", "status": "running"},
+                {"id": "task-8", "title": "Second", "status": "queued"},
+            ],
+            releases=[{"version": "0.1.0", "status": "running"}],
+            release="r1",
+            task="task-7",
+            stage="review",
         )
         state["extra_state"] = {"owner": "nobody"}
 
@@ -519,8 +570,8 @@ class WorkEventStreamTests(_WorkEventsFixture, unittest.TestCase):
             reply = _StreamReply(connection)
             reply.start()
             reply.send_frame(_ack_frame("alpha"))
-            reply.send_frame(_snapshot_frame(state))
-            reply.send_frame(_event_frame(_event_payload("action")))
+            reply.send_frame(state)
+            reply.send_frame(_event_frame("model_action", project="alpha"))
             reply.end()
 
         _server, client, _home = self.make_local_client(handler)
@@ -528,22 +579,24 @@ class WorkEventStreamTests(_WorkEventsFixture, unittest.TestCase):
             next(stream)
             snapshot = next(stream)
             event = next(stream)
-        self.assertIsInstance(snapshot, sdk.WorkEventSnapshot)
-        project = snapshot.project("alpha")
-        self.assertIsNotNone(project)
-        self.assertEqual(project.active["task"], "task-7")
-        self.assertEqual(project.active["stage"], "review")
+        self.assertIsInstance(snapshot, sdk.ProjectState)
+        self.assertEqual(snapshot.project, "alpha")
+        self.assertEqual(snapshot["project"], "alpha")
+        self.assertEqual(snapshot["task"], "task-7")
+        self.assertEqual(snapshot["stage"], "review")
+        self.assertEqual(snapshot.work["task"], "task-7")
+        self.assertEqual(snapshot.work["stage"], "review")
         self.assertEqual(
-            [task["id"] for task in project.tasks], ["task-7", "task-8"]
+            [task["id"] for task in snapshot.tasks], ["task-7", "task-8"]
         )
-        self.assertEqual(project.releases[0]["version"], "0.1.0")
-        self.assertEqual(project["extra_state"], {"owner": "nobody"})
-        self.assertEqual(project.to_dict()["active"]["task"], "task-7")
+        self.assertEqual(snapshot.releases[0]["version"], "0.1.0")
+        self.assertEqual(snapshot["extra_state"], {"owner": "nobody"})
+        self.assertEqual(snapshot.to_dict()["work"]["task"], "task-7")
         self.assertIsInstance(event, sdk.WorkEvent)
 
 
 class WorkEventRestorationTests(_WorkEventsFixture, unittest.TestCase):
-    def test_lost_accepted_stream_restores_with_fresh_snapshot(self) -> None:
+    def test_lost_accepted_stream_restores_with_fresh_state(self) -> None:
         request_count = {"n": 0}
         lock = threading.Lock()
 
@@ -556,22 +609,36 @@ class WorkEventRestorationTests(_WorkEventsFixture, unittest.TestCase):
             if number == 1:
                 reply.send_frame(_ack_frame("alpha"))
                 reply.send_frame(
-                    _snapshot_frame(_project_state("alpha", task="old-task"))
+                    _snapshot_frame(
+                        "alpha",
+                        work={"task": "old-task", "stage": "build"},
+                        task="old-task",
+                    )
                 )
                 reply.send_frame(
                     _event_frame(
-                        _event_payload("action", task="old-task", seq="old-1")
+                        "model_action",
+                        project="alpha",
+                        task="old-task",
+                        seq="old-1",
                     )
                 )
                 reply.end()
                 return
             reply.send_frame(_ack_frame("alpha"))
             reply.send_frame(
-                _snapshot_frame(_project_state("alpha", task="new-task"))
+                _snapshot_frame(
+                    "alpha",
+                    work={"task": "new-task", "stage": "build"},
+                    task="new-task",
+                )
             )
             reply.send_frame(
                 _event_frame(
-                    _event_payload("action", task="new-task", seq="new-1")
+                    "model_action",
+                    project="alpha",
+                    task="new-task",
+                    seq="new-1",
                 )
             )
             reply.end()
@@ -579,15 +646,17 @@ class WorkEventRestorationTests(_WorkEventsFixture, unittest.TestCase):
         server, client, _home = self.make_local_client(handler)
         with client.work_events(project="alpha") as stream:
             first_ack = next(stream)
-            first_snapshot = next(stream)
+            first_state = next(stream)
             first_event = next(stream)
             second_ack = next(stream)
-            second_snapshot = next(stream)
+            second_state = next(stream)
             second_event = next(stream)
         self.assertIsInstance(first_ack, sdk.SubscriptionAcknowledgement)
         self.assertIsInstance(second_ack, sdk.SubscriptionAcknowledgement)
-        self.assertEqual(first_snapshot.project("alpha").active["task"], "old-task")
-        self.assertEqual(second_snapshot.project("alpha").active["task"], "new-task")
+        self.assertIsInstance(first_state, sdk.ProjectState)
+        self.assertIsInstance(second_state, sdk.ProjectState)
+        self.assertEqual(first_state.work["task"], "old-task")
+        self.assertEqual(second_state.work["task"], "new-task")
         self.assertEqual(first_event["seq"], "old-1")
         self.assertEqual(second_event["seq"], "new-1")
         self.assertEqual(len(server.event_requests()), 2)
@@ -600,40 +669,42 @@ class WorkEventRestorationTests(_WorkEventsFixture, unittest.TestCase):
             with lock:
                 request_count["n"] += 1
                 number = request_count["n"]
-            if number == 1:
-                reply = _StreamReply(connection)
-                reply.start()
-                reply.end()
-                return
             reply = _StreamReply(connection)
             reply.start()
+            if number == 1:
+                reply.send_frame(_ack_frame())
+                reply.end()
+                return
             reply.send_frame(_ack_frame())
-            reply.send_frame(
-                _snapshot_frame(_project_state("alpha"), _project_state("beta"))
-            )
-            reply.send_frame(_event_frame(_event_payload("action")))
+            reply.send_frame(_snapshot_frame("alpha"))
+            reply.send_frame(_snapshot_frame("beta"))
+            reply.send_frame(_event_frame("model_action", project="alpha"))
             reply.end()
 
-        _server, client, _home = self.make_local_client(handler)
+        server, client, _home = self.make_local_client(handler)
         with client.work_events() as stream:
-            acknowledgement = next(stream)
-            snapshot = next(stream)
+            first_ack = next(stream)
+            second_ack = next(stream)
+            alpha = next(stream)
+            beta = next(stream)
             event = next(stream)
-        self.assertIsInstance(acknowledgement, sdk.SubscriptionAcknowledgement)
-        self.assertIsInstance(snapshot, sdk.WorkEventSnapshot)
+        self.assertIsInstance(first_ack, sdk.SubscriptionAcknowledgement)
+        self.assertIsInstance(second_ack, sdk.SubscriptionAcknowledgement)
+        self.assertIsInstance(alpha, sdk.ProjectState)
+        self.assertIsInstance(beta, sdk.ProjectState)
+        self.assertEqual([alpha.project, beta.project], ["alpha", "beta"])
         self.assertIsInstance(event, sdk.WorkEvent)
+        self.assertEqual(len(server.event_requests()), 2)
 
     def test_restoration_attempts_are_separated_by_a_bounded_wait(self) -> None:
         def handler(request: dict, connection: socket.socket) -> None:
             reply = _StreamReply(connection)
             reply.start()
             reply.send_frame(_ack_frame("alpha"))
-            reply.send_frame(
-                _snapshot_frame(_project_state("alpha"))
-            )
+            reply.send_frame(_snapshot_frame("alpha"))
             reply.send_frame(
                 _event_frame(
-                    _event_payload("action", seq=request["at"])
+                    "model_action", project="alpha", seq=request["at"]
                 )
             )
             reply.end()
@@ -641,8 +712,10 @@ class WorkEventRestorationTests(_WorkEventsFixture, unittest.TestCase):
         server, client, _home = self.make_local_client(handler)
         with client.work_events(project="alpha") as stream:
             for _ in range(3):
-                self.assertIsInstance(next(stream), sdk.SubscriptionAcknowledgement)
-                self.assertIsInstance(next(stream), sdk.WorkEventSnapshot)
+                self.assertIsInstance(
+                    next(stream), sdk.SubscriptionAcknowledgement
+                )
+                self.assertIsInstance(next(stream), sdk.ProjectState)
                 self.assertIsInstance(next(stream), sdk.WorkEvent)
         times = [request["at"] for request in server.event_requests()]
         self.assertGreaterEqual(len(times), 3)
@@ -661,14 +734,16 @@ class WorkEventRestorationTests(_WorkEventsFixture, unittest.TestCase):
             reply = _StreamReply(connection)
             reply.start()
             reply.send_frame(_ack_frame("alpha"))
-            reply.send_frame(_snapshot_frame(_project_state("alpha")))
-            reply.send_frame(_event_frame(_event_payload("action", seq=1)))
+            reply.send_frame(_snapshot_frame("alpha"))
+            reply.send_frame(
+                _event_frame("model_action", project="alpha", seq=1)
+            )
             _wait_for_close(connection, closed)
 
         _server, client, _home = self.make_local_client(handler)
         stream = client.work_events(project="alpha")
         self.assertIsInstance(next(stream), sdk.SubscriptionAcknowledgement)
-        self.assertIsInstance(next(stream), sdk.WorkEventSnapshot)
+        self.assertIsInstance(next(stream), sdk.ProjectState)
         self.assertEqual(next(stream)["seq"], 1)
         outcome: dict = {}
 
@@ -706,20 +781,22 @@ class WorkEventRestorationTests(_WorkEventsFixture, unittest.TestCase):
             reply.start()
             if number == 1:
                 reply.send_frame(_ack_frame("alpha"))
-                reply.send_frame(_snapshot_frame(_project_state("alpha")))
-                reply.send_frame(_event_frame(_event_payload("action", seq=1)))
+                reply.send_frame(_snapshot_frame("alpha"))
+                reply.send_frame(
+                    _event_frame("model_action", project="alpha", seq=1)
+                )
                 reply.end()
                 first_closed.set()
                 return
             reply.send_frame(_ack_frame("alpha"))
-            reply.send_frame(_snapshot_frame(_project_state("alpha")))
+            reply.send_frame(_snapshot_frame("alpha"))
             reply.end()
 
         server, client, _home = self.make_local_client(handler)
         with mock.patch.object(events_module, "RECONNECT_WAIT", 5.0):
             stream = client.work_events(project="alpha")
             self.assertIsInstance(next(stream), sdk.SubscriptionAcknowledgement)
-            self.assertIsInstance(next(stream), sdk.WorkEventSnapshot)
+            self.assertIsInstance(next(stream), sdk.ProjectState)
             self.assertEqual(next(stream)["seq"], 1)
             self.assertTrue(first_closed.wait(1.0))
             outcome: dict = {}
@@ -752,9 +829,13 @@ class WorkEventRestorationTests(_WorkEventsFixture, unittest.TestCase):
             reply = _StreamReply(connection)
             reply.start()
             reply.send_frame(_ack_frame("alpha"))
-            reply.send_frame(_snapshot_frame(_project_state("alpha")))
-            reply.send_frame(_event_frame(_event_payload("action", seq=1)))
-            reply.send_frame(_event_frame(_event_payload("action", seq=2)))
+            reply.send_frame(_snapshot_frame("alpha"))
+            reply.send_frame(
+                _event_frame("model_action", project="alpha", seq=1)
+            )
+            reply.send_frame(
+                _event_frame("model_action", project="alpha", seq=2)
+            )
             _wait_for_close(connection, closed)
 
         _server, client, _home = self.make_local_client(handler)
@@ -781,17 +862,31 @@ class WorkEventRestorationTests(_WorkEventsFixture, unittest.TestCase):
             if number == 1:
                 reply.send_frame(_ack_frame("alpha"))
                 reply.send_frame(
-                    _snapshot_frame(_project_state("alpha", task="first-task"))
+                    _snapshot_frame(
+                        "alpha",
+                        work={"task": "first-task", "stage": "build"},
+                        task="first-task",
+                    )
                 )
-                reply.send_frame(_event_frame(_event_payload("action", seq="a")))
-                reply.send_frame(_event_frame(_event_payload("action", seq="b")))
+                reply.send_frame(
+                    _event_frame("model_action", project="alpha", seq="a")
+                )
+                reply.send_frame(
+                    _event_frame("model_action", project="alpha", seq="b")
+                )
                 reply.end()
                 return
             reply.send_frame(_ack_frame("alpha"))
             reply.send_frame(
-                _snapshot_frame(_project_state("alpha", task="second-task"))
+                _snapshot_frame(
+                    "alpha",
+                    work={"task": "second-task", "stage": "build"},
+                    task="second-task",
+                )
             )
-            reply.send_frame(_event_frame(_event_payload("action", seq="c")))
+            reply.send_frame(
+                _event_frame("model_action", project="alpha", seq="c")
+            )
             reply.end()
 
         _server, client, _home = self.make_local_client(handler)
@@ -801,7 +896,7 @@ class WorkEventRestorationTests(_WorkEventsFixture, unittest.TestCase):
         kinds = [
             isinstance(item, sdk.SubscriptionAcknowledgement)
             and "ack"
-            or isinstance(item, sdk.WorkEventSnapshot)
+            or isinstance(item, sdk.ProjectState)
             and "snapshot"
             or "event"
             for item in items
@@ -812,20 +907,14 @@ class WorkEventRestorationTests(_WorkEventsFixture, unittest.TestCase):
         )
         events = [item for item in items if isinstance(item, sdk.WorkEvent)]
         self.assertEqual([event["seq"] for event in events], ["a", "b", "c"])
-        snapshots = [
-            item for item in items if isinstance(item, sdk.WorkEventSnapshot)
-        ]
-        self.assertEqual(
-            snapshots[0].project("alpha").active["task"], "first-task"
-        )
-        self.assertEqual(
-            snapshots[1].project("alpha").active["task"], "second-task"
-        )
+        states = [item for item in items if isinstance(item, sdk.ProjectState)]
+        self.assertEqual(states[0].work["task"], "first-task")
+        self.assertEqual(states[1].work["task"], "second-task")
         self.assertEqual(request_count["n"], 2)
 
 
 class WorkEventRefusalTests(_WorkEventsFixture, unittest.TestCase):
-    def test_refused_subscriptions_keep_the_daemon_reason_and_are_not_retried(self) -> None:
+    def test_http_refusals_keep_the_daemon_reason_and_are_not_retried(self) -> None:
         cases = (
             (
                 401,
@@ -844,18 +933,6 @@ class WorkEventRefusalTests(_WorkEventsFixture, unittest.TestCase):
                 "unprotected_channel",
                 "remote access requires a protected channel",
                 sdk.UnprotectedChannelError,
-            ),
-            (
-                400,
-                "invalid_params",
-                "the project 'ghost' is unknown",
-                sdk.InvalidParametersError,
-            ),
-            (
-                400,
-                "unknown_project",
-                "no project named 'ghost' exists",
-                sdk.OperationError,
             ),
         )
         for status, code, message, error_class in cases:
@@ -884,36 +961,49 @@ class WorkEventRefusalTests(_WorkEventsFixture, unittest.TestCase):
                 self.assertIn(message, str(error))
                 self.assertEqual(len(server.event_requests()), 1)
 
+    def test_unknown_project_is_refused_inside_the_accepted_stream(self) -> None:
+        message = "the project 'ghost' is unknown"
+
+        def handler(request: dict, connection: socket.socket) -> None:
+            reply = _StreamReply(connection)
+            reply.start()
+            reply.send_frame(
+                _result_error_frame("operation_failed", message)
+            )
+            reply.end()
+
+        server, client, _home = self.make_local_client(handler)
+        with self.assertRaises(sdk.OperationFailedError) as caught:
+            next(client.work_events(project="ghost"))
+        error = caught.exception
+        self.assertEqual(error.code, "operation_failed")
+        self.assertEqual(error.message, message)
+        self.assertIn(message, str(error))
+        self.assertEqual(len(server.event_requests()), 1)
+
     def test_unsupported_contract_version_is_a_single_version_mismatch_failure(self) -> None:
         message = "API version 1 is not supported; supported versions: 2"
-        version_error = _error_payload(
-            "version_mismatch",
-            message,
-            client_version=1,
-            supported_versions=[2],
-        )
 
-        def http_handler(request: dict, connection: socket.socket) -> None:
-            _send_json(connection, 409, version_error)
+        def stream_handler(request: dict, connection: socket.socket) -> None:
+            reply = _StreamReply(connection)
+            reply.start()
+            reply.send_frame(
+                _result_error_frame(
+                    "version_mismatch",
+                    message,
+                    client_version=1,
+                    supported_versions=[2],
+                )
+            )
+            reply.end()
 
-        server, client, _home = self.make_local_client(http_handler)
+        server, client, _home = self.make_local_client(stream_handler)
         with self.assertRaises(sdk.VersionMismatchError) as caught:
             next(client.work_events())
+        self.assertEqual(caught.exception.code, "version_mismatch")
         self.assertEqual(caught.exception.message, message)
         self.assertEqual(caught.exception.supported_versions, (2,))
         self.assertIn(message, str(caught.exception))
-        self.assertEqual(len(server.event_requests()), 1)
-
-        def frame_handler(request: dict, connection: socket.socket) -> None:
-            reply = _StreamReply(connection)
-            reply.start()
-            reply.send_frame(version_error)
-            reply.end()
-
-        server, client, _home = self.make_local_client(frame_handler)
-        with self.assertRaises(sdk.VersionMismatchError) as caught:
-            next(client.work_events())
-        self.assertEqual(caught.exception.message, message)
         self.assertEqual(len(server.event_requests()), 1)
 
         def rendered_handler(request: dict, connection: socket.socket) -> None:
@@ -934,35 +1024,38 @@ class WorkEventRefusalTests(_WorkEventsFixture, unittest.TestCase):
     def test_refusal_during_restoration_ends_the_stream_once(self) -> None:
         request_count = {"n": 0}
         lock = threading.Lock()
+        message = "the project 'alpha' no longer exists"
 
         def handler(request: dict, connection: socket.socket) -> None:
             with lock:
                 request_count["n"] += 1
                 number = request_count["n"]
+            reply = _StreamReply(connection)
+            reply.start()
             if number == 1:
-                reply = _StreamReply(connection)
-                reply.start()
                 reply.send_frame(_ack_frame("alpha"))
-                reply.send_frame(_snapshot_frame(_project_state("alpha")))
-                reply.send_frame(_event_frame(_event_payload("action")))
+                reply.send_frame(_snapshot_frame("alpha"))
+                reply.send_frame(
+                    _event_frame("model_action", project="alpha")
+                )
                 reply.end()
                 return
-            _send_json(
-                connection,
-                401,
-                _error_payload(
-                    "unauthorized", "the credential was revoked"
-                ),
+            reply.send_frame(
+                _result_error_frame("operation_failed", message)
             )
+            reply.end()
 
         server, client, _home = self.make_local_client(handler)
         with client.work_events(project="alpha") as stream:
             next(stream)
             next(stream)
             next(stream)
-            with self.assertRaises(sdk.UnauthorizedError) as caught:
+            with self.assertRaises(sdk.OperationFailedError) as caught:
                 next(stream)
-        self.assertEqual(caught.exception.message, "the credential was revoked")
+            with self.assertRaises(StopIteration):
+                next(stream)
+        self.assertEqual(caught.exception.code, "operation_failed")
+        self.assertEqual(caught.exception.message, message)
         self.assertEqual(len(server.event_requests()), 2)
 
     def test_unavailable_daemon_is_a_clear_failure(self) -> None:

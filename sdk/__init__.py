@@ -35,7 +35,6 @@ from .events import (
     ProjectState,
     SubscriptionAcknowledgement,
     WorkEvent,
-    WorkEventSnapshot,
     WorkEventStream,
 )
 from .connection import (
@@ -96,7 +95,6 @@ __all__ = [
     "UnverifiedPeerFailure",
     "VersionMismatchError",
     "WorkEvent",
-    "WorkEventSnapshot",
     "WorkEventStream",
     "connect",
 ]

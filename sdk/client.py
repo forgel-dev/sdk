@@ -1031,9 +1031,9 @@ class Client:
         """Open the daemon's live work-event stream for one project or all.
 
         The returned stream yields the subscription acknowledgement, the
-        current state snapshot of each project in scope and then each work
-        event as it arrives. A lost accepted subscription is restored from a
-        fresh subscription and snapshot until the caller stops the stream.
+        current state of each project in scope and then each work event as it
+        arrives. A lost accepted subscription is restored from a fresh
+        subscription and fresh state until the caller stops the stream.
         """
 
         from .events import WorkEventStream
