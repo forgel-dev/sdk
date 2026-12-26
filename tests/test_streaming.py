@@ -62,26 +62,22 @@ def _send_json(connection: socket.socket, status: int, payload: dict) -> None:
 
 
 def _output_frame(
-    data: object,
+    data: str,
     *,
     stream: str = "stdout",
-    live: bool | None = None,
-    progress: object = None,
     api_version: int = 1,
-    **extras: object,
 ) -> dict:
-    frame: dict = {
+    return {
         "api_version": api_version,
         "type": "output",
         "stream": stream,
         "data": data,
     }
-    if live is not None:
-        frame["live"] = live
-    if progress is not None:
-        frame["progress"] = progress
-    frame.update(extras)
-    return frame
+
+
+def _text_progress(text: str, *, live: bool) -> str:
+    """A contract-shaped text progress record carried in an output frame."""
+    return json.dumps({"kind": "text", "text": text, "live": live})
 
 
 def _result_frame(
@@ -477,10 +473,10 @@ class StreamingDeliveryTests(_StreamingTestCase):
         def handler(request: dict, connection: socket.socket) -> None:
             reply = _StreamReply(connection)
             reply.start()
-            reply.send_frame(_output_frame("first", live=True))
+            reply.send_frame(_output_frame(_text_progress("first", live=True)))
             if not allow_next.wait(5.0):
                 return
-            reply.send_frame(_output_frame("second", live=True))
+            reply.send_frame(_output_frame(_text_progress("second", live=True)))
             reply.send_frame(
                 _result_frame("say", result=_envelope("say"))
             )
@@ -644,14 +640,20 @@ class StreamingDeliveryTests(_StreamingTestCase):
 
 class StreamingProgressTests(_StreamingTestCase):
     def test_structured_progress_and_plain_text_are_exposed_without_parsing(self) -> None:
-        record = {"stage": "build", "percent": 40, "text": "building"}
+        text_record = {"kind": "text", "text": "building", "live": True}
+        progress_record = {
+            "kind": "progress",
+            "stage": "build",
+            "percent": 40,
+            "text": "building",
+            "live": False,
+        }
         frames = [
-            _output_frame(
-                "building", progress={"stage": "build", "percent": 40}
-            ),
-            _output_frame(record),
+            _output_frame(json.dumps(text_record)),
+            _output_frame(json.dumps(progress_record) + "\n"),
             _output_frame('{"not": "a progress record"}'),
-            _output_frame("plain", progress="not-a-record"),
+            _output_frame('{"kind": broken'),
+            _output_frame("plain\n"),
             _result_frame("say", result=_envelope("say")),
         ]
         _server, client, _home = self.make_local_client(
@@ -659,20 +661,23 @@ class StreamingProgressTests(_StreamingTestCase):
         )
         pieces, _terminal = _collect(client.stream("say", {"text": "run"}))
         self.assertEqual(pieces[0].text, "building")
-        self.assertEqual(
-            pieces[0].progress, {"stage": "build", "percent": 40}
-        )
+        self.assertEqual(pieces[0].progress, text_record)
+        self.assertTrue(pieces[0].live)
         self.assertEqual(pieces[1].text, "building")
-        self.assertEqual(pieces[1].progress, record)
+        self.assertEqual(pieces[1].progress, progress_record)
+        self.assertFalse(pieces[1].live)
         self.assertEqual(pieces[2].text, '{"not": "a progress record"}')
         self.assertIsNone(pieces[2].progress)
-        self.assertEqual(pieces[3].text, "plain")
+        self.assertEqual(pieces[3].text, '{"kind": broken')
         self.assertIsNone(pieces[3].progress)
+        self.assertEqual(pieces[4].text, "plain\n")
+        self.assertIsNone(pieces[4].progress)
 
     def test_live_text_is_distinguished_from_whole_text(self) -> None:
+        whole = _text_progress("whole", live=False)
         frames = [
-            _output_frame("live", live=True),
-            _output_frame("whole", live=False),
+            _output_frame(_text_progress("live", live=True)),
+            _output_frame(whole),
             _output_frame("unmarked"),
             _result_frame("say", result=_envelope("say")),
         ]
@@ -684,6 +689,7 @@ class StreamingProgressTests(_StreamingTestCase):
             [piece.live for piece in pieces], [True, False, False]
         )
         self.assertEqual([piece.text for piece in pieces], ["live", "whole", "unmarked"])
+        self.assertEqual(pieces[1].progress, json.loads(whole))
 
 
 class StreamingEarlyStopTests(_StreamingTestCase):
@@ -702,12 +708,14 @@ class StreamingEarlyStopTests(_StreamingTestCase):
                 first_request.set()
                 reply = _StreamReply(connection)
                 reply.start()
-                reply.send_frame(_output_frame("first", live=True))
+                reply.send_frame(_output_frame(_text_progress("first", live=True)))
                 if not release_operation.wait(5.0):
                     return
                 for _index in range(100):
                     try:
-                        reply.send_frame(_output_frame("never read", live=True))
+                        reply.send_frame(
+                            _output_frame(_text_progress("never read", live=True))
+                        )
                     except OSError:
                         connection_closed_seen.set()
                         return
@@ -966,11 +974,11 @@ class StreamingFailureTests(_StreamingTestCase):
             reply = _StreamReply(connection)
             reply.start()
             time.sleep(0.3)
-            reply.send_frame(_output_frame("first", live=True))
+            reply.send_frame(_output_frame(_text_progress("first", live=True)))
             time.sleep(0.25)
-            reply.send_frame(_output_frame("second", live=True))
+            reply.send_frame(_output_frame(_text_progress("second", live=True)))
             time.sleep(0.25)
-            reply.send_frame(_output_frame("third", live=True))
+            reply.send_frame(_output_frame(_text_progress("third", live=True)))
             reply.send_frame(_result_frame("say", result=_envelope("say")))
             reply.end()
 
@@ -1019,12 +1027,19 @@ class StreamingAccessTests(_StreamingTestCase):
             _write_frames(
                 connection,
                 [
-                    _output_frame("out", stream="stdout", live=True),
                     _output_frame(
-                        "err",
+                        _text_progress("out", live=True), stream="stdout"
+                    ),
+                    _output_frame(
+                        json.dumps(
+                            {
+                                "kind": "progress",
+                                "step": 2,
+                                "text": "err",
+                                "live": False,
+                            }
+                        ),
                         stream="stderr",
-                        live=False,
-                        progress={"step": 2},
                     ),
                     _result_frame(
                         operation,

@@ -474,15 +474,26 @@ class OutputPiece:
     progress: Mapping[str, Any] | None = None
 
 
-def _live_flag(frame: Mapping[str, Any]) -> bool:
-    for name in ("live", "streamed", "partial", "chunk"):
-        value = frame.get(name)
-        if isinstance(value, bool):
-            return value
-    value = frame.get("final")
-    if isinstance(value, bool):
-        return not value
-    return False
+def _progress_record(data: str) -> dict[str, Any] | None:
+    """Return the structured progress record carried by a piece of output.
+
+    The contract writes progress events on the operation's output stream as
+    JSON objects with a ``kind`` field. Any other content is plain output
+    text and is delivered unchanged.
+    """
+    candidate = data.strip()
+    if not candidate.startswith("{"):
+        return None
+    try:
+        decoded = json.loads(candidate)
+    except ValueError:
+        return None
+    if not isinstance(decoded, dict):
+        return None
+    kind = decoded.get("kind")
+    if not isinstance(kind, str) or not kind:
+        return None
+    return dict(decoded)
 
 
 def _output_piece(operation: str, frame: Mapping[str, Any]) -> OutputPiece:
@@ -491,35 +502,21 @@ def _output_piece(operation: str, frame: Mapping[str, Any]) -> OutputPiece:
         raise _malformed_reply(
             operation, "an output frame carries no usable output channel"
         )
-    raw_data = frame.get("data")
-    progress: dict[str, Any] | None = None
-    candidate = frame.get("progress")
-    if isinstance(raw_data, Mapping):
-        progress = dict(raw_data)
-        textual = raw_data.get("text")
-        text = (
-            textual
-            if isinstance(textual, str)
-            else json.dumps(dict(raw_data), ensure_ascii=False)
+    data = frame.get("data")
+    if not isinstance(data, str):
+        raise _malformed_reply(
+            operation, "an output frame carries no textual data"
         )
-    elif isinstance(raw_data, str):
-        text = raw_data
-        if isinstance(candidate, Mapping):
-            progress = dict(candidate)
-    else:
-        if raw_data is None:
-            text = ""
-        elif isinstance(raw_data, (list, int, float, bool)):
-            text = json.dumps(raw_data, ensure_ascii=False)
-        else:
-            text = str(raw_data)
-        if isinstance(candidate, Mapping):
-            progress = dict(candidate)
+    record = _progress_record(data)
+    if record is None:
+        return OutputPiece(channel=channel, text=data)
+    textual = record.get("text")
+    live = record.get("live")
     return OutputPiece(
         channel=channel,
-        text=text,
-        live=_live_flag(frame),
-        progress=progress,
+        text=textual if isinstance(textual, str) else "",
+        live=live if isinstance(live, bool) else False,
+        progress=record,
     )
 
 
