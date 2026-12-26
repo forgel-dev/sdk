@@ -551,7 +551,7 @@ class WorkEventStreamTests(_WorkEventsFixture, unittest.TestCase):
             [frame["detail"] for frame in sent],
         )
 
-    def test_snapshot_exposes_active_tasks_and_releases_structurally(self) -> None:
+    def test_snapshot_exposes_work_tasks_and_releases_structurally(self) -> None:
         state = _snapshot_frame(
             "alpha",
             work={"task": "task-7", "stage": "review", "status": "running"},
@@ -596,7 +596,7 @@ class WorkEventStreamTests(_WorkEventsFixture, unittest.TestCase):
 
 
 class WorkEventRestorationTests(_WorkEventsFixture, unittest.TestCase):
-    def test_lost_accepted_stream_restores_with_fresh_snapshot(self) -> None:
+    def test_lost_accepted_stream_restores_with_fresh_state(self) -> None:
         request_count = {"n": 0}
         lock = threading.Lock()
 
@@ -914,7 +914,7 @@ class WorkEventRestorationTests(_WorkEventsFixture, unittest.TestCase):
 
 
 class WorkEventRefusalTests(_WorkEventsFixture, unittest.TestCase):
-    def test_refused_subscriptions_keep_the_daemon_reason_and_are_not_retried(self) -> None:
+    def test_http_refusals_keep_the_daemon_reason_and_are_not_retried(self) -> None:
         cases = (
             (
                 401,
