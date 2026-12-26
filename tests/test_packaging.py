@@ -21,6 +21,8 @@ import tomllib
 import unittest
 import zipfile
 
+from sdk._version import normalize as normalize_version
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DISTRIBUTION_NAME = "sdk"
 IMPORT_NAME = "sdk"
@@ -100,6 +102,10 @@ def _declared_version() -> str:
     if match is None:
         raise AssertionError("the package declares no version")
     return match.group(1)
+
+
+def _installed_version() -> str:
+    return normalize_version(_declared_version())
 
 
 class InstalledPackageTests(unittest.TestCase):
@@ -193,14 +199,14 @@ class InstalledPackageTests(unittest.TestCase):
         self.assertNotIn(REPO_ROOT, location.parents)
         self.assertNotIn(str(REPO_ROOT), str(location))
         self.assertEqual(payload["arguments"], [])
-        self.assertEqual(payload["version"], _declared_version())
+        self.assertEqual(payload["version"], _installed_version())
 
     def test_reported_version_matches_installed_version_from_one_declared_value(self) -> None:
         payload = self._payload(SCRIPT_METADATA)
-        declared = _declared_version()
-        self.assertEqual(payload["runtime"], declared)
-        self.assertEqual(payload["installed"], declared)
-        self.assertEqual(payload["recorded"], declared)
+        installed = _installed_version()
+        self.assertEqual(payload["runtime"], installed)
+        self.assertEqual(payload["installed"], installed)
+        self.assertEqual(payload["recorded"], installed)
 
         with (REPO_ROOT / "pyproject.toml").open("rb") as handle:
             project = tomllib.load(handle)["project"]
@@ -223,7 +229,7 @@ class InstalledPackageTests(unittest.TestCase):
         payload = self._payload(SCRIPT_INDEPENDENCE)
         self.assertEqual(payload["engine_modules"], [])
         self.assertIsNone(payload["engine_executable"])
-        self.assertEqual(payload["version"], _declared_version())
+        self.assertEqual(payload["version"], _installed_version())
 
 
 class BuildBackendTests(unittest.TestCase):
@@ -253,8 +259,22 @@ class BuildBackendTests(unittest.TestCase):
         self.assertTrue((self.root / self.payload["wheel"]).is_file())
         self.assertTrue((self.root / self.payload["sdist"]).is_file())
 
+    def test_distribution_carries_a_pep_440_version(self) -> None:
+        expected = _installed_version()
+        self.assertEqual(normalize_version("0.1.0-alpha.7"), "0.1.0a7")
+        self.assertEqual(normalize_version("0.1.0-beta.2"), "0.1.0b2")
+        self.assertEqual(normalize_version("1.2.3-rc.4"), "1.2.3rc4")
+        self.assertEqual(normalize_version("1.2.3"), "1.2.3")
+        self.assertNotIn("-alpha.", self.payload["wheel"])
+        self.assertEqual(
+            self.payload["wheel"], f"{DISTRIBUTION_NAME}-{expected}-py3-none-any.whl"
+        )
+        self.assertEqual(
+            self.payload["sdist"], f"{DISTRIBUTION_NAME}-{expected}.tar.gz"
+        )
+
     def test_wheel_carries_the_package_and_consistent_metadata(self) -> None:
-        declared = _declared_version()
+        declared = _installed_version()
         dist_info = f"{DISTRIBUTION_NAME}-{declared}.dist-info"
         with zipfile.ZipFile(self.root / self.payload["wheel"]) as archive:
             names = set(archive.namelist())
@@ -281,7 +301,7 @@ class BuildBackendTests(unittest.TestCase):
                 self.assertEqual(int(size), len(data))
 
     def test_sdist_carries_the_project_sources(self) -> None:
-        declared = _declared_version()
+        declared = _installed_version()
         with tarfile.open(self.root / self.payload["sdist"]) as archive:
             names = set(archive.getnames())
         base = f"{DISTRIBUTION_NAME}-{declared}"

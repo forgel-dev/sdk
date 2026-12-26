@@ -2,8 +2,9 @@
 
 The package depends on the Python standard library only. The version below is
 the single declared version value of the distribution: the build backend reads
-it from here to record the installed version, so run-time reporting and the
-installed version cannot drift apart.
+it from here and records its PEP 440 form as the installed version, while the
+public attribute reports that same form, so run-time reporting and the installed
+version cannot drift apart.
 """
 
 from .client import (
@@ -38,6 +39,7 @@ from .events import (
     WorkEvent,
     WorkEventStream,
 )
+from ._version import normalize as _normalize_version
 from .connection import (
     API_VERSION,
     DEFAULT_TIMEOUT,
@@ -55,6 +57,7 @@ from .connection import (
 )
 
 __version__ = "0.1.0-alpha.7"
+__version__ = _normalize_version(__version__)
 
 __all__ = [
     "__version__",

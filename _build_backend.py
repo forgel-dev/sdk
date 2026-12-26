@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import importlib.util
 import io
 import re
 import tarfile
@@ -22,6 +23,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 PACKAGE = "sdk"
 VERSION_SOURCE = ROOT / PACKAGE / "__init__.py"
+VERSION_HELPER = ROOT / PACKAGE / "_version.py"
+_normalizer = None
 _VERSION_PATTERN = re.compile(
     r"""^__version__\s*=\s*['"]([^'"]+)['"]""", re.IGNORECASE | re.MULTILINE
 )
@@ -50,11 +53,30 @@ def _name() -> str:
     return _normalize(_project()["name"])
 
 
-def _version() -> str:
+def _declared_version() -> str:
     match = _VERSION_PATTERN.search(VERSION_SOURCE.read_text(encoding="utf-8"))
     if match is None:
         raise RuntimeError(f"no __version__ declaration in {VERSION_SOURCE}")
     return match.group(1)
+
+
+def _normalize_version(value: str) -> str:
+    global _normalizer
+    if _normalizer is None:
+        spec = importlib.util.spec_from_file_location("_sdk_version", VERSION_HELPER)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"cannot load version helper {VERSION_HELPER}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _normalizer = module.normalize
+    try:
+        return _normalizer(value)
+    except ValueError as error:
+        raise RuntimeError(str(error)) from error
+
+
+def _version() -> str:
+    return _normalize_version(_declared_version())
 
 
 def _dist_info_name() -> str:

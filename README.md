@@ -18,9 +18,11 @@ daemon. Its only runtime dependency is the Python standard library.
 
 ## Installation
 
-Install the published package from the package index:
+The package builds and installs from this repository's sources without network
+access, without a package index and without dependency resolution. From the
+repository directory:
 
-    python3 -m pip install sdk
+    python3 -m pip install --no-index --no-deps .
 
 The installation needs no manual preparation beyond a Python runtime: there is
 no environment to configure, no dependency to resolve by hand, and no token to
@@ -28,9 +30,9 @@ set up for same-machine access. Importing the package needs neither the Forgel
 engine nor any other part of the product.
 
 The distribution is named `sdk`, and its public import name is `sdk`.
-`sdk.__version__` reports the version of the installed package. It is the same
-version the installation records for the distribution, and both come from one
-declared version value, so they cannot drift apart.
+`sdk.__version__` reports the version of the installed package in its PEP 440
+form. It is the same version the installation records for the distribution,
+and both come from one declared version value, so they cannot drift apart.
 
 ## First connection and first operation
 
