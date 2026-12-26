@@ -6,6 +6,6 @@ it from here to record the installed version, so run-time reporting and the
 installed version cannot drift apart.
 """
 
-__version__ = "0.0.0"
+__version__ = "0.1.0-alpha.1"
 
 __all__ = ["__version__"]
