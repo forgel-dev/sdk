@@ -528,7 +528,17 @@ class OperationSurfaceTests(_OperationTestCase):
         documented = {
             name.replace("-", "_") for name in DOCUMENTED_OPERATIONS
         }
-        self.assertEqual(public, documented | {"call", "stream"})
+        self.assertEqual(
+            public,
+            documented
+            | {
+                "call",
+                "stream",
+                "work_events",
+                "answer_input",
+                "end_answer_input",
+            },
+        )
 
     def test_every_documented_operation_can_be_invoked_with_its_parameters(
         self,

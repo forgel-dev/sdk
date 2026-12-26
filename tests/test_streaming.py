@@ -503,7 +503,8 @@ class StreamingDeliveryTests(_StreamingTestCase):
         request = requests[0]
         self.assertEqual(request["method"], "POST")
         self.assertEqual(request["path"], "/v1/operations/say")
-        self.assertEqual(request["json"], {"params": {"text": "run"}})
+        self.assertEqual(request["json"]["params"], {"text": "run"})
+        self.assertTrue(request["json"]["request_id"])
         self.assertEqual(
             request["headers"].get("x-forgel-api-version"),
             str(sdk.API_VERSION),

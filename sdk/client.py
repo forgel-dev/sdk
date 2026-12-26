@@ -15,14 +15,23 @@ reply's outcome is used, and a reply reporting an unsupported version, no
 version at all, or a daemon refusal of the carried version becomes one clear
 version-mismatch error naming the carried version and the versions the daemon
 supports. The library never retries a call with another version.
+
+Every request names itself while it is in flight: the identifier the caller
+supplied, or one the library names when the caller supplied none, readable from
+the running request the caller holds. A request that reads the client's answer
+input names that identifier, so the caller addresses its answer input and the
+statement that no more input follows to that request while the running request
+keeps delivering its output and its terminal outcome.
 """
 
 from __future__ import annotations
 
 import json
+import uuid
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 from .connection import (
     API_VERSION,
@@ -48,6 +57,9 @@ _TYPE_DESCRIPTIONS = {
     "boolean": "a boolean",
     "strings": "a list of text values",
 }
+
+_NON_EMPTY_PARAMETERS = ("request_id",)
+ANSWER_INPUT_OPERATION = "answer_input"
 
 
 @dataclass(frozen=True)
@@ -477,6 +489,19 @@ class OutputPiece:
     progress: Mapping[str, Any] | None = None
 
 
+@dataclass(frozen=True)
+class AnswerInputRequest:
+    """A running request asks the client for its answer input.
+
+    ``request_id`` is the identifier the running request is named by; the
+    caller delivers a piece of answer input with
+    :meth:`Client.answer_input` and states that no more input follows with
+    :meth:`Client.end_answer_input` against that identifier.
+    """
+
+    request_id: str
+
+
 def _progress_record(data: str) -> dict[str, Any] | None:
     """Return the structured progress record carried by a piece of output.
 
@@ -526,11 +551,14 @@ def _output_piece(operation: str, frame: Mapping[str, Any]) -> OutputPiece:
 class OperationStream:
     """Incrementally delivers one running operation's output and its outcome.
 
-    Iteration yields :class:`OutputPiece` items as the daemon produces them and
-    ends with the single :class:`OperationResult` of a successful operation. A
-    failed operation raises its structured :class:`OperationError` instead. The
-    stream is a context manager; leaving it or calling :meth:`close` releases
-    the connection at once without waiting for the operation to finish.
+    Iteration yields :class:`OutputPiece` items as the daemon produces them,
+    an :class:`AnswerInputRequest` when the running request asks for the
+    client's answer input, and ends with the single :class:`OperationResult` of
+    a successful operation. A failed operation raises its structured
+    :class:`OperationError` instead. ``request_id`` is the identifier the
+    running request is named by while it is in flight. The stream is a context
+    manager; leaving it or calling :meth:`close` releases the connection at
+    once without waiting for the operation to finish.
     """
 
     def __init__(
@@ -540,9 +568,12 @@ class OperationStream:
         status: int,
         reader: Any,
         carried: Any,
+        *,
+        request_id: str | None = None,
     ) -> None:
         self.connection = connection
         self.operation_name = operation
+        self.request_id = request_id
         self._operation = operation
         self._status = status
         self._reader = reader
@@ -559,7 +590,7 @@ class OperationStream:
             operation=self._operation,
         )
 
-    def __next__(self) -> OutputPiece | OperationResult:
+    def __next__(self) -> OutputPiece | AnswerInputRequest | OperationResult:
         if self._closed:
             raise StopIteration
         if self._status != 200:
@@ -637,6 +668,8 @@ class OperationStream:
                     )
                     self.close()
                     return result
+                if frame_type == "need_stdin":
+                    return AnswerInputRequest(request_id=self.request_id or "")
                 if frame_type == "output":
                     return _output_piece(self._operation, frame)
             except BaseException:
@@ -716,8 +749,31 @@ def _validate_parameters(
                 f"{_TYPE_DESCRIPTIONS[parameter.kind]}",
                 operation=operation.name,
             )
+        if parameter.name in _NON_EMPTY_PARAMETERS and value == "":
+            raise InvalidParametersError(
+                f"the parameter '{parameter.name}' of operation "
+                f"'{operation.name}' must not be empty",
+                operation=operation.name,
+            )
         validated[parameter.name] = value
     return validated
+
+
+def _checked_request_id(value: Any, *, operation: str | None = None) -> str:
+    if not isinstance(value, str) or not value:
+        raise InvalidParametersError(
+            "the request identifier must be a non-empty text value",
+            operation=operation,
+        )
+    return value
+
+
+def _named_request_id(value: Any) -> str:
+    """The caller's request identifier, or one the library names itself."""
+
+    if value is None:
+        return uuid.uuid4().hex
+    return _checked_request_id(value)
 
 
 def _carried_version(api_version: Any) -> Any:
@@ -932,7 +988,10 @@ def _prepare_invocation(
     operation: str,
     params: Mapping[str, Any] | None,
     api_version: Any,
-) -> tuple[Any, bytes]:
+    *,
+    request_id: Any = None,
+    answer_input: bool = False,
+) -> tuple[Any, bytes, str]:
     spec = OPERATIONS.get(operation)
     if spec is None:
         raise UnsupportedOperationError(
@@ -944,8 +1003,19 @@ def _prepare_invocation(
         spec, {} if params is None else params
     )
     carried = _carried_version(api_version)
-    body = json.dumps({"params": supplied}, ensure_ascii=False).encode("utf-8")
-    return carried, body
+    if not isinstance(answer_input, bool):
+        raise InvalidParametersError(
+            "the answer input declaration must be a boolean",
+            operation=operation,
+        )
+    named = _named_request_id(request_id)
+    payload: dict[str, Any] = {"params": supplied, "request_id": named}
+    if answer_input:
+        payload["context"] = {
+            "stdin": {"present": True, "isatty": False, "answerable": True}
+        }
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    return carried, body, named
 
 
 def _invoke(
@@ -954,8 +1024,11 @@ def _invoke(
     params: Mapping[str, Any] | None,
     *,
     api_version: Any,
+    request_id: Any = None,
 ) -> OperationResult:
-    carried, body = _prepare_invocation(operation, params, api_version)
+    carried, body, _named = _prepare_invocation(
+        operation, params, api_version, request_id=request_id
+    )
     status, _headers, reply = connection._post(
         f"/v1/operations/{operation}",
         body,
@@ -970,14 +1043,82 @@ def _stream(
     params: Mapping[str, Any] | None,
     *,
     api_version: Any,
+    request_id: Any = None,
+    answer_input: bool = False,
 ) -> OperationStream:
-    carried, body = _prepare_invocation(operation, params, api_version)
+    carried, body, named = _prepare_invocation(
+        operation,
+        params,
+        api_version,
+        request_id=request_id,
+        answer_input=answer_input,
+    )
     status, _headers, reader = connection._post_stream(
         f"/v1/operations/{operation}",
         body,
         api_version=str(carried),
     )
-    return OperationStream(connection, operation, status, reader, carried)
+    return OperationStream(
+        connection, operation, status, reader, carried, request_id=named
+    )
+
+
+def _input_request_id(value: Any) -> str:
+    if value is _UNSET:
+        raise InvalidParametersError(
+            "the required parameter 'request_id' of the answer input is missing",
+            operation=ANSWER_INPUT_OPERATION,
+        )
+    return _checked_request_id(value, operation=ANSWER_INPUT_OPERATION)
+
+
+def _send_answer_input(
+    connection: Connection,
+    request_id: str,
+    payload: Mapping[str, Any],
+    *,
+    api_version: Any,
+) -> OperationResult:
+    carried = _carried_version(api_version)
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    status, _headers, reply = connection._post(
+        f"/v1/requests/{quote(request_id, safe='')}/input",
+        body,
+        api_version=str(carried),
+    )
+    return _interpret_answer_input(connection, status, reply, carried)
+
+
+def _interpret_answer_input(
+    connection: Connection,
+    status: int,
+    reply: bytes,
+    carried: Any,
+) -> OperationResult:
+    if status != 200:
+        return _interpret_response(
+            connection, ANSWER_INPUT_OPERATION, status, reply, carried
+        )
+    payload = _parse_object(reply)
+    if payload is None:
+        raise _malformed_reply(
+            ANSWER_INPUT_OPERATION,
+            "the daemon answered the answer input without an acknowledgement",
+        )
+    _check_reply_version(ANSWER_INPUT_OPERATION, payload, carried)
+    if (
+        payload.get("ok") is False
+        and isinstance(payload.get("error"), dict)
+    ):
+        raise _error_from_payload(
+            ANSWER_INPUT_OPERATION, payload["error"], carried, frame=payload
+        )
+    if payload.get("type") == "input" and payload.get("ok") is True:
+        return OperationResult(ANSWER_INPUT_OPERATION, payload)
+    raise _malformed_reply(
+        ANSWER_INPUT_OPERATION,
+        "the daemon sent no structured acknowledgement of the answer input",
+    )
 
 
 def _collect(**values: Any) -> dict[str, Any]:
@@ -992,7 +1133,10 @@ class Client:
     A client consumes an authorized :class:`Connection` established by
     :func:`sdk.connect`. Each documented operation has one callable taking the
     documented parameters; ``api_version`` states the protocol version the
-    request carries, defaulting to the version the library speaks.
+    request carries, defaulting to the version the library speaks. Every
+    request names itself while it is in flight: ``request_id`` is the
+    caller's identifier or one the library names when the caller supplies none,
+    which a streamed running request reports as its own identifier.
     """
 
     def __init__(self, connection: Connection) -> None:
@@ -1003,23 +1147,87 @@ class Client:
         operation: str,
         params: Mapping[str, Any] | None = None,
         *,
+        request_id: Any = None,
         api_version: Any = None,
     ) -> OperationResult:
         """Invoke the named documented operation with the supplied parameters."""
 
-        return _invoke(self.connection, operation, params, api_version=api_version)
+        return _invoke(
+            self.connection,
+            operation,
+            params,
+            request_id=request_id,
+            api_version=api_version,
+        )
 
     def stream(
         self,
         operation: str,
         params: Mapping[str, Any] | None = None,
         *,
+        request_id: Any = None,
+        answer_input: bool = False,
         api_version: Any = None,
     ) -> OperationStream:
-        """Invoke the named operation and stream its output and terminal outcome."""
+        """Invoke the named operation and stream its output and terminal outcome.
+
+        ``request_id`` names the running request while it is in flight; the
+        library names the request when the caller supplies none, and the
+        identifier is readable from the returned stream. ``answer_input``
+        declares that the client supplies the running request's answer input,
+        so the stream presents an :class:`AnswerInputRequest` when the request
+        asks for it.
+        """
 
         return _stream(
-            self.connection, operation, params, api_version=api_version
+            self.connection,
+            operation,
+            params,
+            request_id=request_id,
+            answer_input=answer_input,
+            api_version=api_version,
+        )
+
+    def answer_input(
+        self,
+        *,
+        request_id: Any = _UNSET,
+        data: Any = _UNSET,
+        api_version: Any = None,
+    ) -> OperationResult:
+        """Deliver one piece of answer input to the named running request.
+
+        The returned outcome is the daemon's acknowledgement of the accepted
+        input.
+        """
+
+        identifier = _input_request_id(request_id)
+        if not isinstance(data, str):
+            raise InvalidParametersError(
+                "the parameter 'data' of the answer input must be a text value",
+                operation=ANSWER_INPUT_OPERATION,
+            )
+        return _send_answer_input(
+            self.connection,
+            identifier,
+            {"type": "stdin", "data": data},
+            api_version=api_version,
+        )
+
+    def end_answer_input(
+        self,
+        *,
+        request_id: Any = _UNSET,
+        api_version: Any = None,
+    ) -> OperationResult:
+        """State that no more answer input follows for the named request."""
+
+        identifier = _input_request_id(request_id)
+        return _send_answer_input(
+            self.connection,
+            identifier,
+            {"type": "stdin_eof"},
+            api_version=api_version,
         )
 
     def work_events(
@@ -1315,6 +1523,7 @@ __all__ = [
     "ERROR_CLASSES",
     "OPERATIONS",
     "SUPPORTED_API_VERSIONS",
+    "AnswerInputRequest",
     "Client",
     "ForbiddenError",
     "InternalError",
