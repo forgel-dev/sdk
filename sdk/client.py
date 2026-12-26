@@ -1,0 +1,1051 @@
+"""Invoke every documented daemon operation with structured outcomes.
+
+The client invokes only the operations the daemon API contract documents and
+sends only their documented parameters. A successful call returns the
+documented structured outcome — the common outcome fields together with the
+operation-specific fields — and a failure raises one structured error carrying
+the stable failure code the daemon named, its message unchanged and every
+additional structured detail the daemon attached.
+
+Every request states the protocol version the library speaks, unless the
+caller states another version for the call; that version is carried unchanged
+and is never validated against the versions the library itself speaks. The
+protocol version the daemon reports on every reply is checked before the
+reply's outcome is used, and a reply reporting an unsupported version, no
+version at all, or a daemon refusal of the carried version becomes one clear
+version-mismatch error naming the carried version and the versions the daemon
+supports. The library never retries a call with another version.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from .connection import API_VERSION, Connection, DaemonUnavailableFailure
+
+SUPPORTED_API_VERSIONS = (API_VERSION,)
+COMMON_RESULT_FIELDS = ("ok", "kind", "text", "error")
+
+_UNSET = object()
+_MISSING = object()
+
+_TYPE_DESCRIPTIONS = {
+    "string": "a text value",
+    "integer": "an integer",
+    "boolean": "a boolean",
+    "strings": "a list of text values",
+}
+
+
+@dataclass(frozen=True)
+class Parameter:
+    """One documented parameter of an operation."""
+
+    name: str
+    kind: str
+    required: bool = False
+
+
+@dataclass(frozen=True)
+class Operation:
+    """One documented operation: its accepted parameters and result fields."""
+
+    name: str
+    parameters: tuple[Parameter, ...]
+    result_fields: tuple[str, ...]
+
+    @property
+    def callable_name(self) -> str:
+        return self.name.replace("-", "_")
+
+
+def _operation(
+    name: str,
+    parameters: tuple[tuple[Any, ...], ...],
+    result_fields: tuple[str, ...],
+) -> Operation:
+    specs = tuple(
+        Parameter(
+            parameter[0],
+            parameter[1],
+            len(parameter) > 2 and bool(parameter[2]),
+        )
+        for parameter in parameters
+    )
+    return Operation(name, specs, tuple(result_fields))
+
+
+OPERATIONS: dict[str, Operation] = {
+    operation.name: operation
+    for operation in (
+        _operation(
+            "say",
+            (
+                ("text", "string"),
+                ("project", "string"),
+                ("session", "string"),
+                ("actor", "string"),
+            ),
+            (
+                "actions",
+                "request",
+                "changes",
+                "repo",
+                "queued",
+                "task",
+                "task_id",
+                "proposal",
+                "files",
+            ),
+        ),
+        _operation("projects", (("session", "string"),), ("session", "projects")),
+        _operation(
+            "session",
+            (
+                ("session", "string"),
+                ("project", "string"),
+                ("release", "boolean"),
+            ),
+            ("session", "project", "questions"),
+        ),
+        _operation(
+            "use",
+            (("project", "string", True), ("session", "string")),
+            ("session", "project"),
+        ),
+        _operation(
+            "history",
+            (("session", "string"), ("limit", "integer")),
+            ("session", "project", "history"),
+        ),
+        _operation(
+            "tasks",
+            (("project", "string"), ("session", "string")),
+            ("project", "tasks"),
+        ),
+        _operation("active", (("session", "string"),), ("project",)),
+        _operation(
+            "project-for",
+            (("folder", "string", True), ("session", "string")),
+            ("folder", "project"),
+        ),
+        _operation(
+            "questions",
+            (("project", "string"), ("session", "string")),
+            ("project", "questions"),
+        ),
+        _operation(
+            "answer",
+            (
+                ("project", "string"),
+                ("session", "string"),
+                ("question_id", "string", True),
+                ("options", "strings"),
+                ("text", "string"),
+                ("decline", "boolean"),
+                ("actor", "string"),
+            ),
+            ("project", "question", "decision"),
+        ),
+        _operation(
+            "interrupt",
+            (
+                ("request_id", "string", True),
+                ("project", "string"),
+                ("session", "string"),
+            ),
+            ("request_id", "interrupted", "reason", "operation", "project"),
+        ),
+        _operation(
+            "status",
+            (("project", "string"), ("session", "string")),
+            ("project", "release"),
+        ),
+        _operation(
+            "task",
+            (
+                ("project", "string"),
+                ("session", "string"),
+                ("action", "string", True),
+                ("task_id", "string"),
+                ("actor", "string"),
+                ("notes", "string"),
+                ("title", "string"),
+                ("requirements", "strings"),
+                ("acceptance", "strings"),
+                ("constraints", "strings"),
+                ("repo", "string"),
+                ("test_command", "string"),
+            ),
+            ("project", "task"),
+        ),
+        _operation(
+            "plan",
+            (
+                ("project", "string"),
+                ("session", "string"),
+                ("goal", "string"),
+                ("status", "boolean"),
+                ("max_tasks", "integer"),
+                ("release_class", "string"),
+                ("dry_run", "boolean"),
+            ),
+            ("project", "plan"),
+        ),
+        _operation("pause", (("session", "string"),), ("paused",)),
+        _operation(
+            "resume",
+            (("project", "string"), ("session", "string")),
+            ("paused", "session", "project"),
+        ),
+        _operation(
+            "command",
+            (("argv", "strings", True),),
+            ("exit_code",),
+        ),
+    )
+}
+
+
+class OperationError(Exception):
+    """Structured failure of a daemon operation.
+
+    ``code`` is the stable machine-readable failure code the daemon named,
+    unchanged when the library does not know that code. ``message`` is the
+    daemon's message unchanged. ``details`` keeps every additional structured
+    field the daemon attached to the failure, and ``result`` is the operation's
+    own failure result when the daemon reported one.
+    """
+
+    code = "operation_error"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = None,
+        details: Mapping[str, Any] | None = None,
+        result: "OperationResult | None" = None,
+        operation: str | None = None,
+    ) -> None:
+        if code is not None:
+            self.code = str(code)
+        self.message = str(message)
+        self.details: dict[str, Any] = dict(details) if details else {}
+        self.result = result
+        self.operation = operation
+        super().__init__(self.message)
+
+    def __str__(self) -> str:
+        if self.operation is not None:
+            prefix = f"the operation '{self.operation}' failed"
+        else:
+            prefix = "the daemon refused the request"
+        if self.message:
+            return f"{prefix}: {self.message} (error code: {self.code})"
+        return f"{prefix} (error code: {self.code})"
+
+
+class MalformedRequestError(OperationError):
+    """The request is not a valid request of the daemon API."""
+
+    code = "malformed_request"
+
+
+class UnsupportedOperationError(OperationError):
+    """The named operation is not part of the daemon API contract."""
+
+    code = "unsupported_operation"
+
+
+class InvalidParametersError(OperationError):
+    """A parameter or context field is unknown or wrongly typed."""
+
+    code = "invalid_params"
+
+
+class OperationFailedError(OperationError):
+    """The operation ran and did not succeed."""
+
+    code = "operation_failed"
+
+
+class OperationInterruptedError(OperationError):
+    """The request ended because a client interrupted it."""
+
+    code = "interrupted"
+
+
+class ForbiddenError(OperationError):
+    """The request is valid but not allowed from where it arrived."""
+
+    code = "forbidden"
+
+
+class InternalError(OperationError):
+    """The operation could not complete because of an internal failure."""
+
+    code = "internal_error"
+
+
+class UnauthorizedError(OperationError):
+    """The request carries no valid local credential or access token."""
+
+    code = "unauthorized"
+
+
+class UntrustedPeerError(OperationError):
+    """The connection was not made on the daemon's machine."""
+
+    code = "untrusted_peer"
+
+
+class RemoteAccessDisabledError(OperationError):
+    """The request comes from another machine and network access is disabled."""
+
+    code = "remote_access_disabled"
+
+
+class UnprotectedChannelError(OperationError):
+    """The request comes from another machine without a protected channel."""
+
+    code = "unprotected_channel"
+
+
+class VersionMismatchError(OperationError):
+    """The daemon and the client do not agree on the protocol version."""
+
+    code = "version_mismatch"
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        client_version: Any,
+        supported_versions: Any = (),
+        details: Mapping[str, Any] | None = None,
+        result: "OperationResult | None" = None,
+        operation: str | None = None,
+    ) -> None:
+        self.client_version = client_version
+        self.supported_versions = tuple(supported_versions)
+        super().__init__(
+            message,
+            details=details,
+            result=result,
+            operation=operation,
+        )
+
+    def incompatibility_text(self) -> str:
+        return _incompatibility_text(
+            self.client_version, self.supported_versions
+        )
+
+    def __str__(self) -> str:
+        naming = self.incompatibility_text()
+        if self.message and self.message != naming:
+            return f"{naming}: {self.message}"
+        return naming
+
+
+def _incompatibility_text(
+    client_version: Any, supported_versions: tuple[Any, ...]
+) -> str:
+    client = "none" if client_version is None else str(client_version)
+    if supported_versions:
+        supported = ", ".join(
+            str(version) for version in supported_versions
+        )
+        return (
+            "the daemon and client API versions do not match: the client "
+            f"carried API version {client}; the daemon supports API "
+            f"version(s) {supported}"
+        )
+    return (
+        "the daemon and client API versions do not match: the client "
+        f"carried API version {client}; the daemon reported no supported "
+        "API version"
+    )
+
+
+ERROR_CLASSES: dict[str, type[OperationError]] = {
+    "malformed_request": MalformedRequestError,
+    "unsupported_operation": UnsupportedOperationError,
+    "invalid_params": InvalidParametersError,
+    "operation_failed": OperationFailedError,
+    "interrupted": OperationInterruptedError,
+    "forbidden": ForbiddenError,
+    "internal_error": InternalError,
+    "unauthorized": UnauthorizedError,
+    "untrusted_peer": UntrustedPeerError,
+    "remote_access_disabled": RemoteAccessDisabledError,
+    "unprotected_channel": UnprotectedChannelError,
+}
+
+
+class OperationResult(Mapping[str, Any]):
+    """The documented structured outcome of one operation.
+
+    Carries the common outcome fields (``ok``, ``kind``, ``text``, ``error``)
+    together with every operation-specific field the daemon reported. Supports
+    mapping access and attribute access to every field.
+    """
+
+    def __init__(self, operation: str, fields: Mapping[str, Any]) -> None:
+        self.operation_name = operation
+        self._fields = dict(fields)
+
+    @property
+    def ok(self) -> bool:
+        return self._fields.get("ok") is True
+
+    @property
+    def kind(self) -> str:
+        value = self._fields.get("kind", "")
+        return value if isinstance(value, str) else ""
+
+    @property
+    def text(self) -> str:
+        value = self._fields.get("text", "")
+        return value if isinstance(value, str) else ""
+
+    @property
+    def error(self) -> str:
+        value = self._fields.get("error", "")
+        return value if isinstance(value, str) else ""
+
+    def __getitem__(self, name: str) -> Any:
+        return self._fields[name]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._fields)
+
+    def __len__(self) -> int:
+        return len(self._fields)
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        try:
+            return self._fields[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(self._fields)
+
+    def __repr__(self) -> str:
+        return (
+            f"OperationResult(operation_name={self.operation_name!r}, "
+            f"fields={self._fields!r})"
+        )
+
+
+def _matches(kind: str, value: Any) -> bool:
+    if kind == "string":
+        return isinstance(value, str)
+    if kind == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if kind == "boolean":
+        return isinstance(value, bool)
+    if kind == "strings":
+        return isinstance(value, list) and all(
+            isinstance(item, str) for item in value
+        )
+    return False
+
+
+def _validate_parameters(
+    operation: Operation, params: Mapping[str, Any]
+) -> dict[str, Any]:
+    if not isinstance(params, Mapping):
+        raise InvalidParametersError(
+            f"the parameters of operation '{operation.name}' must be an object",
+            operation=operation.name,
+        )
+    known = {parameter.name: parameter for parameter in operation.parameters}
+    for name in params:
+        if name not in known:
+            raise InvalidParametersError(
+                f"the parameter '{name}' is not part of operation "
+                f"'{operation.name}'",
+                operation=operation.name,
+            )
+    validated: dict[str, Any] = {}
+    for parameter in operation.parameters:
+        if parameter.name not in params:
+            if parameter.required:
+                raise InvalidParametersError(
+                    f"the required parameter '{parameter.name}' of operation "
+                    f"'{operation.name}' is missing",
+                    operation=operation.name,
+                )
+            continue
+        value = params[parameter.name]
+        if not _matches(parameter.kind, value):
+            raise InvalidParametersError(
+                f"the parameter '{parameter.name}' of operation "
+                f"'{operation.name}' must be "
+                f"{_TYPE_DESCRIPTIONS[parameter.kind]}",
+                operation=operation.name,
+            )
+        validated[parameter.name] = value
+    return validated
+
+
+def _carried_version(api_version: Any) -> Any:
+    if api_version is None:
+        return API_VERSION
+    if isinstance(api_version, bool) or not isinstance(api_version, (int, str)):
+        raise ValueError("the protocol version must be an integer or a text value")
+    if isinstance(api_version, str) and (
+        not api_version
+        or not api_version.isascii()
+        or any(
+            character.isspace() or ord(character) < 32 or ord(character) >= 127
+            for character in api_version
+        )
+    ):
+        raise ValueError("the protocol version is not usable in a request header")
+    return api_version
+
+
+def _malformed_reply(operation: str, detail: str) -> OperationError:
+    return OperationError(
+        f"the daemon answered operation '{operation}' without a usable "
+        f"result: {detail}",
+        code="malformed_reply",
+        operation=operation,
+    )
+
+
+def _check_reply_version(operation: str, reply: Mapping[str, Any]) -> None:
+    reported = reply.get("api_version", _MISSING)
+    if (
+        not isinstance(reported, bool)
+        and isinstance(reported, int)
+        and reported in SUPPORTED_API_VERSIONS
+    ):
+        return
+    if reported is _MISSING or reported is None:
+        supported_versions: tuple[Any, ...] = ()
+    else:
+        supported_versions = (reported,)
+    raise VersionMismatchError(
+        _incompatibility_text(API_VERSION, supported_versions),
+        client_version=API_VERSION,
+        supported_versions=supported_versions,
+        operation=operation,
+    )
+
+
+def _parse_ndjson(operation: str, body: bytes) -> list[dict[str, Any]]:
+    try:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError:
+        raise _malformed_reply(operation, "the reply is not UTF-8 text") from None
+    frames: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            frame = json.loads(line)
+        except ValueError:
+            raise _malformed_reply(
+                operation, "a reply frame is not JSON"
+            ) from None
+        if not isinstance(frame, dict):
+            raise _malformed_reply(
+                operation, "a reply frame is not a JSON object"
+            )
+        frames.append(frame)
+    return frames
+
+
+def _parse_object(body: bytes) -> dict[str, Any] | None:
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _error_from_payload(
+    operation: str,
+    error: Mapping[str, Any],
+    carried: Any,
+    *,
+    frame: Mapping[str, Any],
+) -> OperationError:
+    code = error.get("code")
+    if not isinstance(code, str) or not code:
+        return _malformed_reply(operation, "a failure carries no failure code")
+    raw_message = error.get("message")
+    message = raw_message if isinstance(raw_message, str) else ""
+    details = {
+        key: value for key, value in error.items() if key not in ("code", "message")
+    }
+    raw_result = frame.get("result")
+    result = (
+        OperationResult(operation, raw_result)
+        if isinstance(raw_result, dict)
+        else None
+    )
+    if code == "version_mismatch":
+        reported_client = details.get("client_version", carried)
+        if reported_client is None:
+            reported_client = carried
+        reported_supported = details.get("supported_versions")
+        if not isinstance(reported_supported, (list, tuple)):
+            reported_supported = ()
+        mismatch_message = message or _incompatibility_text(
+            reported_client, tuple(reported_supported)
+        )
+        return VersionMismatchError(
+            mismatch_message,
+            client_version=reported_client,
+            supported_versions=tuple(reported_supported),
+            details=details,
+            result=None,
+            operation=operation,
+        )
+    error_class = ERROR_CLASSES.get(code)
+    if error_class is None:
+        return OperationError(
+            message,
+            code=code,
+            details=details,
+            result=result,
+            operation=operation,
+        )
+    return error_class(
+        message,
+        details=details,
+        result=result,
+        operation=operation,
+    )
+
+
+def _result_from_frame(
+    operation: str, frame: Mapping[str, Any], carried: Any
+) -> OperationResult:
+    ok = frame.get("ok")
+    if ok is True:
+        raw = frame.get("result")
+        if not isinstance(raw, dict):
+            raise _malformed_reply(
+                operation, "a successful result frame carries no result object"
+            )
+        return OperationResult(operation, raw)
+    if ok is False:
+        error = frame.get("error")
+        if not isinstance(error, dict):
+            raise _malformed_reply(
+                operation, "a failed result frame carries no error object"
+            )
+        raise _error_from_payload(operation, error, carried, frame=frame)
+    raise _malformed_reply(
+        operation, "the result frame carries no structured success indication"
+    )
+
+
+def _interpret_response(
+    connection: Connection,
+    operation: str,
+    status: int,
+    body: bytes,
+    carried: Any,
+) -> OperationResult:
+    if status == 200:
+        frames = _parse_ndjson(operation, body)
+        terminal: dict[str, Any] | None = None
+        for frame in frames:
+            _check_reply_version(operation, frame)
+            if (
+                frame.get("type") == "error"
+                and frame.get("ok") is False
+                and isinstance(frame.get("error"), dict)
+            ):
+                raise _error_from_payload(
+                    operation, frame["error"], carried, frame=frame
+                )
+            if frame.get("type") == "result":
+                terminal = frame
+        if terminal is None:
+            raise _malformed_reply(
+                operation, "the daemon sent no terminal result frame"
+            )
+        return _result_from_frame(operation, terminal, carried)
+    payload = _parse_object(body)
+    if payload is None:
+        raise DaemonUnavailableFailure(
+            f"the daemon at {connection.base_url} is unavailable: the "
+            f"listener answered with HTTP status {status} and not as the daemon"
+        )
+    _check_reply_version(operation, payload)
+    if (
+        payload.get("type") == "error"
+        and payload.get("ok") is False
+        and isinstance(payload.get("error"), dict)
+    ):
+        raise _error_from_payload(
+            operation, payload["error"], carried, frame=payload
+        )
+    if payload.get("type") == "result":
+        return _result_from_frame(operation, payload, carried)
+    raise _malformed_reply(
+        operation,
+        f"the daemon sent no usable outcome with HTTP status {status}",
+    )
+
+
+def _invoke(
+    connection: Connection,
+    operation: str,
+    params: Mapping[str, Any] | None,
+    *,
+    api_version: Any,
+) -> OperationResult:
+    spec = OPERATIONS.get(operation)
+    if spec is None:
+        raise UnsupportedOperationError(
+            f"the operation '{operation}' is not part of the daemon API "
+            "contract",
+            details={"supported_operations": list(OPERATIONS)},
+        )
+    supplied = _validate_parameters(
+        spec, {} if params is None else params
+    )
+    carried = _carried_version(api_version)
+    body = json.dumps({"params": supplied}, ensure_ascii=False).encode("utf-8")
+    status, _headers, reply = connection._post(
+        f"/v1/operations/{operation}",
+        body,
+        api_version=str(carried),
+    )
+    return _interpret_response(connection, operation, status, reply, carried)
+
+
+def _collect(**values: Any) -> dict[str, Any]:
+    return {
+        name: value for name, value in values.items() if value is not _UNSET
+    }
+
+
+class Client:
+    """Invokes every operation the daemon API contract documents.
+
+    A client consumes an authorized :class:`Connection` established by
+    :func:`sdk.connect`. Each documented operation has one callable taking the
+    documented parameters; ``api_version`` states the protocol version the
+    request carries, defaulting to the version the library speaks.
+    """
+
+    def __init__(self, connection: Connection) -> None:
+        self.connection = connection
+
+    def call(
+        self,
+        operation: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        api_version: Any = None,
+    ) -> OperationResult:
+        """Invoke the named documented operation with the supplied parameters."""
+
+        return _invoke(self.connection, operation, params, api_version=api_version)
+
+    def say(
+        self,
+        *,
+        text: Any = _UNSET,
+        project: Any = _UNSET,
+        session: Any = _UNSET,
+        actor: Any = _UNSET,
+        api_version: Any = None,
+    ) -> OperationResult:
+        return self.call(
+            "say",
+            _collect(
+                text=text, project=project, session=session, actor=actor
+            ),
+            api_version=api_version,
+        )
+
+    def projects(
+        self,
+        *,
+        session: Any = _UNSET,
+        api_version: Any = None,
+    ) -> OperationResult:
+        return self.call(
+            "projects", _collect(session=session), api_version=api_version
+        )
+
+    def session(
+        self,
+        *,
+        session: Any = _UNSET,
+        project: Any = _UNSET,
+        release: Any = _UNSET,
+        api_version: Any = None,
+    ) -> OperationResult:
+        return self.call(
+            "session",
+            _collect(session=session, project=project, release=release),
+            api_version=api_version,
+        )
+
+    def use(
+        self,
+        *,
+        project: Any = _UNSET,
+        session: Any = _UNSET,
+        api_version: Any = None,
+    ) -> OperationResult:
+        return self.call(
+            "use",
+            _collect(project=project, session=session),
+            api_version=api_version,
+        )
+
+    def history(
+        self,
+        *,
+        session: Any = _UNSET,
+        limit: Any = _UNSET,
+        api_version: Any = None,
+    ) -> OperationResult:
+        return self.call(
+            "history",
+            _collect(session=session, limit=limit),
+            api_version=api_version,
+        )
+
+    def tasks(
+        self,
+        *,
+        project: Any = _UNSET,
+        session: Any = _UNSET,
+        api_version: Any = None,
+    ) -> OperationResult:
+        return self.call(
+            "tasks",
+            _collect(project=project, session=session),
+            api_version=api_version,
+        )
+
+    def active(
+        self,
+        *,
+        session: Any = _UNSET,
+        api_version: Any = None,
+    ) -> OperationResult:
+        return self.call(
+            "active", _collect(session=session), api_version=api_version
+        )
+
+    def project_for(
+        self,
+        *,
+        folder: Any = _UNSET,
+        session: Any = _UNSET,
+        api_version: Any = None,
+    ) -> OperationResult:
+        return self.call(
+            "project-for",
+            _collect(folder=folder, session=session),
+            api_version=api_version,
+        )
+
+    def questions(
+        self,
+        *,
+        project: Any = _UNSET,
+        session: Any = _UNSET,
+        api_version: Any = None,
+    ) -> OperationResult:
+        return self.call(
+            "questions",
+            _collect(project=project, session=session),
+            api_version=api_version,
+        )
+
+    def answer(
+        self,
+        *,
+        project: Any = _UNSET,
+        session: Any = _UNSET,
+        question_id: Any = _UNSET,
+        options: Any = _UNSET,
+        text: Any = _UNSET,
+        decline: Any = _UNSET,
+        actor: Any = _UNSET,
+        api_version: Any = None,
+    ) -> OperationResult:
+        return self.call(
+            "answer",
+            _collect(
+                project=project,
+                session=session,
+                question_id=question_id,
+                options=options,
+                text=text,
+                decline=decline,
+                actor=actor,
+            ),
+            api_version=api_version,
+        )
+
+    def interrupt(
+        self,
+        *,
+        request_id: Any = _UNSET,
+        project: Any = _UNSET,
+        session: Any = _UNSET,
+        api_version: Any = None,
+    ) -> OperationResult:
+        return self.call(
+            "interrupt",
+            _collect(
+                request_id=request_id, project=project, session=session
+            ),
+            api_version=api_version,
+        )
+
+    def status(
+        self,
+        *,
+        project: Any = _UNSET,
+        session: Any = _UNSET,
+        api_version: Any = None,
+    ) -> OperationResult:
+        return self.call(
+            "status",
+            _collect(project=project, session=session),
+            api_version=api_version,
+        )
+
+    def task(
+        self,
+        *,
+        project: Any = _UNSET,
+        session: Any = _UNSET,
+        action: Any = _UNSET,
+        task_id: Any = _UNSET,
+        actor: Any = _UNSET,
+        notes: Any = _UNSET,
+        title: Any = _UNSET,
+        requirements: Any = _UNSET,
+        acceptance: Any = _UNSET,
+        constraints: Any = _UNSET,
+        repo: Any = _UNSET,
+        test_command: Any = _UNSET,
+        api_version: Any = None,
+    ) -> OperationResult:
+        return self.call(
+            "task",
+            _collect(
+                project=project,
+                session=session,
+                action=action,
+                task_id=task_id,
+                actor=actor,
+                notes=notes,
+                title=title,
+                requirements=requirements,
+                acceptance=acceptance,
+                constraints=constraints,
+                repo=repo,
+                test_command=test_command,
+            ),
+            api_version=api_version,
+        )
+
+    def plan(
+        self,
+        *,
+        project: Any = _UNSET,
+        session: Any = _UNSET,
+        goal: Any = _UNSET,
+        status: Any = _UNSET,
+        max_tasks: Any = _UNSET,
+        release_class: Any = _UNSET,
+        dry_run: Any = _UNSET,
+        api_version: Any = None,
+    ) -> OperationResult:
+        return self.call(
+            "plan",
+            _collect(
+                project=project,
+                session=session,
+                goal=goal,
+                status=status,
+                max_tasks=max_tasks,
+                release_class=release_class,
+                dry_run=dry_run,
+            ),
+            api_version=api_version,
+        )
+
+    def pause(
+        self,
+        *,
+        session: Any = _UNSET,
+        api_version: Any = None,
+    ) -> OperationResult:
+        return self.call(
+            "pause", _collect(session=session), api_version=api_version
+        )
+
+    def resume(
+        self,
+        *,
+        project: Any = _UNSET,
+        session: Any = _UNSET,
+        api_version: Any = None,
+    ) -> OperationResult:
+        return self.call(
+            "resume",
+            _collect(project=project, session=session),
+            api_version=api_version,
+        )
+
+    def command(
+        self,
+        *,
+        argv: Any = _UNSET,
+        api_version: Any = None,
+    ) -> OperationResult:
+        return self.call(
+            "command", _collect(argv=argv), api_version=api_version
+        )
+
+
+__all__ = [
+    "API_VERSION",
+    "COMMON_RESULT_FIELDS",
+    "ERROR_CLASSES",
+    "OPERATIONS",
+    "SUPPORTED_API_VERSIONS",
+    "Client",
+    "ForbiddenError",
+    "InternalError",
+    "InvalidParametersError",
+    "MalformedRequestError",
+    "Operation",
+    "OperationError",
+    "OperationFailedError",
+    "OperationInterruptedError",
+    "OperationResult",
+    "Parameter",
+    "RemoteAccessDisabledError",
+    "UnauthorizedError",
+    "UnsupportedOperationError",
+    "UnprotectedChannelError",
+    "UntrustedPeerError",
+    "VersionMismatchError",
+]

@@ -185,6 +185,84 @@ class Connection:
             )
         return f"Connection(mode={self.mode!r}, base_url={self.base_url!r})"
 
+    def _post(
+        self, path: str, body: bytes, *, api_version: str
+    ) -> tuple[int, dict[str, str], bytes]:
+        """Send one JSON POST carrying the stated contract version.
+
+        Establishing the socket is bounded; once the connection is
+        established the reply is awaited without truncating the daemon's
+        work.
+        """
+
+        deadline = time.monotonic() + DEFAULT_TIMEOUT
+        raw: socket.socket | None = None
+        connection: socket.socket | None = None
+        try:
+            try:
+                raw = _open_tcp(self._host, self._port, deadline)
+            except (TimeoutError, socket.timeout):
+                raise DaemonUnavailableFailure(
+                    f"the daemon at {self.base_url} is unavailable: it did not "
+                    f"accept a connection within {DEFAULT_TIMEOUT:g} seconds"
+                ) from None
+            except OSError as exc:
+                raise DaemonUnavailableFailure(
+                    f"the daemon at {self.base_url} is unavailable: nothing "
+                    f"accepted a connection ({exc.__class__.__name__}); the "
+                    "library does not start a daemon"
+                ) from None
+            connection = raw
+            if self._scheme == "https":
+                assert self._ssl_context is not None
+                raw.settimeout(_remaining(deadline))
+                try:
+                    connection = self._ssl_context.wrap_socket(
+                        raw, server_hostname=self._host
+                    )
+                except (TimeoutError, socket.timeout):
+                    raise DaemonUnavailableFailure(
+                        f"the daemon at {self.base_url} is unavailable: the "
+                        "protected channel was not established within the "
+                        f"bounded wait of {DEFAULT_TIMEOUT:g} seconds"
+                    ) from None
+                except (ssl.SSLError, OSError):
+                    raise DaemonUnavailableFailure(
+                        f"the daemon at {self.base_url} is unavailable: the "
+                        "protected channel could not be verified"
+                    ) from None
+            try:
+                _send_post_request(
+                    connection,
+                    self._host_header,
+                    path,
+                    {
+                        VERSION_HEADER: api_version,
+                        AUTHORIZATION_HEADER: self._authorization_header(),
+                    },
+                    body,
+                    None,
+                )
+                status, headers, reply = _read_http_response(connection, None)
+            except _BadReply:
+                raise DaemonUnavailableFailure(
+                    f"the daemon at {self.base_url} is unavailable: the "
+                    "listener does not answer as the daemon"
+                ) from None
+            except OSError as exc:
+                raise DaemonUnavailableFailure(
+                    f"the daemon at {self.base_url} is unavailable: the "
+                    f"request failed ({exc.__class__.__name__})"
+                ) from None
+            return status, headers, reply
+        finally:
+            for sock in (connection, raw):
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+
 
 def _redact(text: str, secrets: tuple[str, ...]) -> str:
     result = str(text)
@@ -539,13 +617,13 @@ def _open_tcp(host: str, port: int, deadline: float) -> socket.socket:
     raise OSError("the address resolves to no usable destination")
 
 
-def _recv(sock: socket.socket, deadline: float) -> bytes:
-    sock.settimeout(_remaining(deadline))
+def _recv(sock: socket.socket, deadline: float | None) -> bytes:
+    sock.settimeout(None if deadline is None else _remaining(deadline))
     return sock.recv(65536)
 
 
 def _read_http_response(
-    sock: socket.socket, deadline: float
+    sock: socket.socket, deadline: float | None
 ) -> tuple[int, dict[str, str], bytes]:
     buffer = bytearray()
     while b"\r\n\r\n" not in buffer:
@@ -605,7 +683,7 @@ def _send_request(
     sock: socket.socket,
     host_header: str,
     headers: dict[str, str],
-    deadline: float,
+    deadline: float | None,
 ) -> None:
     lines = [
         f"GET {HANDSHAKE_PATH} HTTP/1.1",
@@ -616,8 +694,30 @@ def _send_request(
     for name, value in headers.items():
         lines.append(f"{name}: {value}")
     request = ("\r\n".join(lines) + "\r\n\r\n").encode("iso-8859-1")
-    sock.settimeout(_remaining(deadline))
+    sock.settimeout(None if deadline is None else _remaining(deadline))
     sock.sendall(request)
+
+
+def _send_post_request(
+    sock: socket.socket,
+    host_header: str,
+    path: str,
+    headers: dict[str, str],
+    body: bytes,
+    deadline: float | None,
+) -> None:
+    lines = [
+        f"POST {path} HTTP/1.1",
+        f"Host: {host_header}",
+        "Connection: close",
+        "Content-Type: application/json",
+        f"Content-Length: {len(body)}",
+    ]
+    for name, value in headers.items():
+        lines.append(f"{name}: {value}")
+    head = ("\r\n".join(lines) + "\r\n\r\n").encode("iso-8859-1")
+    sock.settimeout(None if deadline is None else _remaining(deadline))
+    sock.sendall(head + body)
 
 
 def _parse_json(body: bytes) -> Any:
