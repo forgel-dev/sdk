@@ -22,7 +22,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .connection import (
     API_VERSION,
@@ -32,6 +32,9 @@ from .connection import (
     _BadReply,
     _BodyTruncated,
 )
+
+if TYPE_CHECKING:
+    from .events import WorkEventStream
 
 SUPPORTED_API_VERSIONS = (API_VERSION,)
 COMMON_RESULT_FIELDS = ("ok", "kind", "text", "error")
@@ -1017,6 +1020,26 @@ class Client:
 
         return _stream(
             self.connection, operation, params, api_version=api_version
+        )
+
+    def work_events(
+        self,
+        *,
+        project: Any = None,
+        api_version: Any = None,
+    ) -> WorkEventStream:
+        """Open the daemon's live work-event stream for one project or all.
+
+        The returned stream yields the subscription acknowledgement, the
+        current state snapshot of each project in scope and then each work
+        event as it arrives. A lost accepted subscription is restored from a
+        fresh subscription and snapshot until the caller stops the stream.
+        """
+
+        from .events import WorkEventStream
+
+        return WorkEventStream(
+            self.connection, project=project, api_version=api_version
         )
 
     def say(

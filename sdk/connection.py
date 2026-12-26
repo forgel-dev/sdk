@@ -334,6 +334,65 @@ class Connection:
                 pass
             raise
 
+    def _get_stream(
+        self, path: str, *, api_version: str
+    ) -> tuple[int, dict[str, str], "_HttpBodyReader"]:
+        """Send one GET and return its reply body as an incremental reader.
+
+        Establishing the socket and receiving the reply head are bounded; once
+        the daemon answers, reading the stream holds no deadline so the stream
+        stays open until it ends or the caller releases it.
+        """
+
+        connection = self._open_transport(DEFAULT_TIMEOUT)
+        try:
+            head_deadline = time.monotonic() + DEFAULT_TIMEOUT
+            try:
+                _send_get_request(
+                    connection,
+                    self._host_header,
+                    path,
+                    {
+                        VERSION_HEADER: api_version,
+                        AUTHORIZATION_HEADER: self._authorization_header(),
+                    },
+                    head_deadline,
+                )
+                status, headers, leftover = _read_http_head(
+                    connection, head_deadline
+                )
+                reader = _HttpBodyReader(
+                    connection,
+                    headers,
+                    leftover,
+                    deadline=None,
+                    max_bytes=None,
+                )
+            except (TimeoutError, socket.timeout):
+                raise DaemonUnavailableFailure(
+                    f"the daemon at {self.base_url} is unavailable: it did not "
+                    "answer within the bounded wait of "
+                    f"{DEFAULT_TIMEOUT:g} seconds"
+                ) from None
+            except _BadReply:
+                raise DaemonUnavailableFailure(
+                    f"the daemon at {self.base_url} is unavailable: the "
+                    "listener does not answer as the daemon"
+                ) from None
+            except OSError as exc:
+                raise DaemonUnavailableFailure(
+                    f"the daemon at {self.base_url} is unavailable: the "
+                    f"request failed ({exc.__class__.__name__})"
+                ) from None
+            connection.settimeout(None)
+            return status, headers, reader
+        except BaseException:
+            try:
+                connection.close()
+            except OSError:
+                pass
+            raise
+
 
 def _redact(text: str, secrets: tuple[str, ...]) -> str:
     result = str(text)
@@ -919,6 +978,15 @@ class _HttpBodyReader:
         except OSError:
             pass
 
+    def abort(self) -> None:
+        """Close the reader and wake a read blocked on another thread at once."""
+
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.close()
+
 
 def _read_http_response(
     sock: socket.socket, deadline: float | None
@@ -979,6 +1047,25 @@ def _send_post_request(
     head = ("\r\n".join(lines) + "\r\n\r\n").encode("iso-8859-1")
     sock.settimeout(None if deadline is None else _remaining(deadline))
     sock.sendall(head + body)
+
+
+def _send_get_request(
+    sock: socket.socket,
+    host_header: str,
+    path: str,
+    headers: dict[str, str],
+    deadline: float | None,
+) -> None:
+    lines = [
+        f"GET {path} HTTP/1.1",
+        f"Host: {host_header}",
+        "Connection: close",
+    ]
+    for name, value in headers.items():
+        lines.append(f"{name}: {value}")
+    request = ("\r\n".join(lines) + "\r\n\r\n").encode("iso-8859-1")
+    sock.settimeout(None if deadline is None else _remaining(deadline))
+    sock.sendall(request)
 
 
 def _parse_json(body: bytes) -> Any:

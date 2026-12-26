@@ -31,6 +31,13 @@ from .client import (
     UntrustedPeerError,
     VersionMismatchError,
 )
+from .events import (
+    ProjectState,
+    SubscriptionAcknowledgement,
+    WorkEvent,
+    WorkEventSnapshot,
+    WorkEventStream,
+)
 from .connection import (
     API_VERSION,
     DEFAULT_TIMEOUT,
@@ -77,14 +84,19 @@ __all__ = [
     "OperationStream",
     "OutputPiece",
     "Parameter",
+    "ProjectState",
     "RefusedLocalAccessFailure",
     "RemoteAccessDisabledError",
     "StreamInterruptedError",
+    "SubscriptionAcknowledgement",
     "UnauthorizedError",
     "UnsupportedOperationError",
     "UnprotectedChannelError",
     "UntrustedPeerError",
     "UnverifiedPeerFailure",
     "VersionMismatchError",
+    "WorkEvent",
+    "WorkEventSnapshot",
+    "WorkEventStream",
     "connect",
 ]
