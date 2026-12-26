@@ -6,6 +6,37 @@ it from here to record the installed version, so run-time reporting and the
 installed version cannot drift apart.
 """
 
+from .connection import (
+    API_VERSION,
+    DEFAULT_TIMEOUT,
+    Connection,
+    ConnectionFailure,
+    DaemonRefusedFailure,
+    DaemonUnavailableFailure,
+    FailureCategory,
+    InvalidRemoteAddressFailure,
+    InvalidRemoteTokenFailure,
+    MissingRemoteSettingFailure,
+    RefusedLocalAccessFailure,
+    UnverifiedPeerFailure,
+    connect,
+)
+
 __version__ = "0.1.0-alpha.1"
 
-__all__ = ["__version__"]
+__all__ = [
+    "__version__",
+    "API_VERSION",
+    "DEFAULT_TIMEOUT",
+    "Connection",
+    "ConnectionFailure",
+    "DaemonRefusedFailure",
+    "DaemonUnavailableFailure",
+    "FailureCategory",
+    "InvalidRemoteAddressFailure",
+    "InvalidRemoteTokenFailure",
+    "MissingRemoteSettingFailure",
+    "RefusedLocalAccessFailure",
+    "UnverifiedPeerFailure",
+    "connect",
+]
