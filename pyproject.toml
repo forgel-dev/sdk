@@ -1,6 +1,11 @@
+[build-system]
+requires = []
+build-backend = "_build_backend"
+backend-path = ["."]
+
 [project]
 name = "sdk"
-version = "0.0.0"
+dynamic = ["version"]
 description = "Thin Python client library (SDK) for the Forgel daemon HTTP REST API contract"
 readme = "README.md"
 requires-python = ">=3.11"

@@ -7,8 +7,10 @@ Native project instructions for sdk. Forgel reads this file first, then
 
 Thin Python client library (SDK) for the Forgel daemon HTTP REST API contract, with no runtime dependencies beyond the Python standard library.
 
-This is a new repository; the first tasks scaffold the stack. Keep this
-summary current when the structure changes.
+The repository holds one installable Python package whose only runtime
+requirement is the Python standard library; it builds and installs without
+network access. Client capabilities over the daemon API are added later. Keep
+this summary current when the structure changes.
 
 ## Rules
 
