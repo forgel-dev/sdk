@@ -86,12 +86,18 @@ token:
 the current user's engine home on the same machine.
 
 - Same-machine access is automatic: the caller configures no token and no
-  connection setting. The daemon records its loopback interface and its
-  per-user local credential in the engine home, and the library obtains that
-  local credential without any configuration step by the caller.
-- The trust boundary is the current operating-system user. The library uses
-  the recorded loopback interface and local credential only when they are
-  private to the current operating-system user and name a loopback address.
+  connection setting. The daemon records its local interface and its per-user
+  local credential in the engine home, and the library obtains that local
+  credential without any configuration step by the caller.
+- The trust boundary is the current operating-system user and the local
+  machine. The library uses the recorded local interface and local credential
+  only when they are private to the current operating-system user and the
+  recorded interface is on this machine: a loopback address, an address
+  assigned to this machine, or a local host name that resolves only to
+  addresses on this machine. Only addresses on this machine are ever
+  contacted; a recorded address or name that is not on this machine, or cannot
+  be shown to resolve only to addresses on this machine, is refused before
+  anything is contacted.
 - The listener is confirmed as the daemon of that engine home before the local
   credential is sent.
 - `sdk.connect(engine_home=...)` selects another engine home on the same
@@ -101,10 +107,10 @@ the current user's engine home on the same machine.
   caller receives a `DaemonUnavailableFailure` (`daemon_unavailable`). The
   library never starts a daemon in response.
 - When the local access material is unusable for the current operating-system
-  user — the credential is missing, the material is not private, it names a
-  non-loopback address, or it cannot be read — the connection is refused with
-  `RefusedLocalAccessFailure` (`refused_local_access`) before any connection
-  is made.
+  user — the credential is missing, the material is not private, the recorded
+  interface is not local to this machine, or it cannot be read — the connection
+  is refused with `RefusedLocalAccessFailure` (`refused_local_access`) before
+  any connection is made.
 
 The connection object reports `mode` (`"local"` or `"remote"`), `is_remote`,
 `base_url`, `engine_home`, `instance` and `api_version`. Its string
@@ -274,7 +280,7 @@ stable `category` from `sdk.FailureCategory`:
 | Category | Error class | Meaning |
 |---|---|---|
 | `daemon_unavailable` | `DaemonUnavailableFailure` | No daemon answered, or the listener did not answer as the daemon; the library does not start one |
-| `refused_local_access` | `RefusedLocalAccessFailure` (a `DaemonUnavailableFailure`) | The local access material is unusable for the current user (missing credential, not private, non-loopback or unreadable); the connection is refused |
+| `refused_local_access` | `RefusedLocalAccessFailure` (a `DaemonUnavailableFailure`) | The local access material is unusable for the current user (missing credential, not private, not local to the machine or unreadable); the connection is refused |
 | `invalid_remote_address` | `InvalidRemoteAddressFailure` | The remote address is not an `https://host[:port]` address |
 | `missing_remote_setting` | `MissingRemoteSettingFailure` | A remote address or an access token is missing |
 | `invalid_remote_token` | `InvalidRemoteTokenFailure` | The access token cannot be carried as a bearer credential |

@@ -11,6 +11,7 @@ import base64
 import builtins
 import contextlib
 import hashlib
+import ipaddress
 import json
 import os
 import pathlib
@@ -227,6 +228,35 @@ class _Server:
     def raw_text(self) -> str:
         with self._lock:
             return bytes(self.received_bytes).decode("iso-8859-1", "replace")
+
+
+@contextlib.contextmanager
+def _name_resolves_to(name: str, addresses: list[tuple[int, str]]):
+    """Resolve one local name to the stated addresses without any resolver."""
+
+    original = socket.getaddrinfo
+
+    def resolve(host, port, *args, **kwargs):
+        if host != name:
+            return original(host, port, *args, **kwargs)
+        targets = []
+        for family, address in addresses:
+            if family == socket.AF_INET6:
+                sockaddr = (address, port, 0, 0)
+            else:
+                sockaddr = (address, port)
+            targets.append((family, socket.SOCK_STREAM, 6, "", sockaddr))
+        return targets
+
+    with mock.patch.object(socket, "getaddrinfo", side_effect=resolve):
+        yield
+
+
+def _is_loopback_text(address: str) -> bool:
+    try:
+        return ipaddress.ip_address(address).is_loopback
+    except ValueError:
+        return False
 
 
 @contextlib.contextmanager
@@ -459,10 +489,65 @@ class LocalConnectionTests(_ConnectionTestCase):
 
         self.assertEqual(connection.mode, "local")
 
-    def test_refuses_non_loopback_recorded_address_without_connecting(self) -> None:
+    def test_connects_to_local_daemon_recorded_under_a_local_name(self) -> None:
+        root = self.make_root()
+        home = root / "home"
+        server = self.local_daemon(home)
+        self.write_local(home, address="localhost", port=server.port)
+
+        connection = sdk.connect(engine_home=home)
+
+        self.assertEqual(connection.mode, "local")
+        self.assertFalse(connection.is_remote)
+        self.assertEqual(connection.engine_home, home.resolve())
+        self.assertEqual(connection.base_url, f"http://localhost:{server.port}")
+        self.assertEqual(connection.instance, _home_instance(home))
+        self.assertEqual(connection.api_version, 1)
+        self.assertEqual(
+            connection._authorization_header(), "Bearer " + LOCAL_CREDENTIAL
+        )
+        self.assertNotIn(LOCAL_CREDENTIAL, repr(connection))
+        self.assertNotIn(LOCAL_CREDENTIAL, str(connection))
+        self.assertEqual(len(server.requests), 1)
+        request = server.requests[0]
+        self.assertEqual(request["method"], "GET")
+        self.assertEqual(request["path"], "/v1/handshake")
+        self.assertNotIn("authorization", request["headers"])
+        self.assertNotIn(LOCAL_CREDENTIAL, request["raw"].decode("iso-8859-1"))
+
+    def test_local_name_with_several_local_addresses_reaches_the_listening_one(
+        self,
+    ) -> None:
+        root = self.make_root()
+        home = root / "home"
+        server = self.local_daemon(home)
+        self.write_local(home, address="several.local", port=server.port)
+
+        started = time.monotonic()
+        with _name_resolves_to(
+            "several.local",
+            [
+                (socket.AF_INET6, "::1"),
+                (socket.AF_INET, "127.0.0.1"),
+            ],
+        ):
+            connection = sdk.connect(engine_home=home, timeout=2.0)
+        elapsed = time.monotonic() - started
+
+        self.assertEqual(connection.mode, "local")
+        self.assertFalse(connection.is_remote)
+        self.assertEqual(connection.base_url, f"http://several.local:{server.port}")
+        self.assertEqual(connection.instance, _home_instance(home))
+        self.assertEqual(connection.api_version, 1)
+        self.assertLess(elapsed, 2.0)
+        self.assertEqual(len(server.requests), 1)
+
+    def test_refuses_recorded_address_not_local_to_the_machine_without_connecting(
+        self,
+    ) -> None:
         root = self.make_root()
         for index, address in enumerate(
-            ("localhost", "0.0.0.0", "192.0.2.10", "")
+            ("0.0.0.0", "192.0.2.10", "", "bad/host")
         ):
             with self.subTest(address=address):
                 home = root / f"home-{index}"
@@ -477,10 +562,276 @@ class LocalConnectionTests(_ConnectionTestCase):
                     error.category, sdk.FailureCategory.REFUSED_LOCAL_ACCESS
                 )
                 self.assertIsInstance(error, sdk.DaemonUnavailableFailure)
-                self.assertIn("loopback", error.message.lower())
+                self.assertIn("not local to the machine", error.message.lower())
+                self.assertIn("unavailable", error.message.lower())
                 self.assertIn("refus", error.message.lower())
                 self.assert_secret_absent(LOCAL_CREDENTIAL, error)
                 self.assert_no_connections(server)
+
+    def test_refuses_name_resolving_outside_the_machine_before_connecting(
+        self,
+    ) -> None:
+        root = self.make_root()
+        cases = (
+            ("outside-only", [(socket.AF_INET, "192.0.2.10")]),
+            (
+                "mixed",
+                [(socket.AF_INET, "127.0.0.1"), (socket.AF_INET, "192.0.2.10")],
+            ),
+        )
+        for index, (label, addresses) in enumerate(cases):
+            with self.subTest(resolution=label):
+                home = root / f"home-{index}"
+                server = self.start_server(lambda request: None)
+                self.write_local(
+                    home, address="outside.local", port=server.port
+                )
+                with _name_resolves_to("outside.local", addresses):
+                    with self.assertRaises(
+                        sdk.RefusedLocalAccessFailure
+                    ) as context:
+                        sdk.connect(engine_home=home)
+                error = context.exception
+                self.assertEqual(
+                    error.category, sdk.FailureCategory.REFUSED_LOCAL_ACCESS
+                )
+                self.assertIsInstance(error, sdk.DaemonUnavailableFailure)
+                self.assertIn("not local to the machine", error.message.lower())
+                self.assertIn("refus", error.message.lower())
+                self.assert_secret_absent(LOCAL_CREDENTIAL, error)
+                self.assert_no_connections(server)
+
+    def test_refuses_local_name_that_cannot_be_resolved_before_connecting(
+        self,
+    ) -> None:
+        root = self.make_root()
+        home = root / "home"
+        server = self.start_server(lambda request: None)
+        self.write_local(home, address="unresolvable.local", port=server.port)
+        original = socket.getaddrinfo
+
+        def fail_lookup(host, port, *args, **kwargs):
+            if host == "unresolvable.local":
+                raise socket.gaierror(socket.EAI_NONAME, "not resolvable")
+            return original(host, port, *args, **kwargs)
+
+        with mock.patch.object(
+            socket, "getaddrinfo", side_effect=fail_lookup
+        ):
+            with self.assertRaises(sdk.RefusedLocalAccessFailure) as context:
+                sdk.connect(engine_home=home)
+        error = context.exception
+        self.assertEqual(
+            error.category, sdk.FailureCategory.REFUSED_LOCAL_ACCESS
+        )
+        self.assertIsInstance(error, sdk.DaemonUnavailableFailure)
+        self.assertIn("not local to the machine", error.message.lower())
+        self.assertIn("refus", error.message.lower())
+        self.assert_secret_absent(LOCAL_CREDENTIAL, error)
+        self.assert_no_connections(server)
+
+    def test_never_attempts_a_connection_outside_the_machine(self) -> None:
+        root = self.make_root()
+        original_connect = socket.socket.connect
+
+        def run_case(index, label, address, resolution, expected_success):
+            home = root / f"home-{index}"
+            server = self.local_daemon(home)
+            self.write_local(home, address=address, port=server.port)
+            attempted: list[str] = []
+
+            def recording_connect(sock, target):
+                attempted.append(target[0])
+                return original_connect(sock, target)
+
+            with self.subTest(scenario=label):
+                with mock.patch.object(
+                    socket.socket, "connect", recording_connect
+                ):
+                    if resolution is None:
+                        with contextlib.nullcontext():
+                            connection = self._try_connect(
+                                home, expected_success
+                            )
+                    else:
+                        with _name_resolves_to(address, resolution):
+                            connection = self._try_connect(
+                                home, expected_success
+                            )
+                for target in attempted:
+                    self.assertTrue(
+                        _is_loopback_text(target),
+                        f"connection attempted outside the machine: {target}",
+                    )
+                if expected_success:
+                    self.assertIsNotNone(connection)
+                    self.assertEqual(len(server.requests), 1)
+                else:
+                    self.assertIsNone(connection)
+                    self.assertEqual(attempted, [])
+                    self.assert_no_connections(server)
+
+        run_case(0, "loopback", "127.0.0.1", None, True)
+        run_case(1, "outside-address", "192.0.2.10", None, False)
+        run_case(
+            2,
+            "local-name",
+            "localname.local",
+            [(socket.AF_INET6, "::1"), (socket.AF_INET, "127.0.0.1")],
+            True,
+        )
+        run_case(
+            3,
+            "outside-name",
+            "outside.local",
+            [(socket.AF_INET, "192.0.2.10")],
+            False,
+        )
+        run_case(
+            4,
+            "mixed-name",
+            "mixed.local",
+            [(socket.AF_INET, "127.0.0.1"), (socket.AF_INET, "192.0.2.10")],
+            False,
+        )
+
+    def _try_connect(self, home: pathlib.Path, expected_success: bool):
+        try:
+            connection = sdk.connect(engine_home=home, timeout=2.0)
+        except sdk.ConnectionFailure:
+            if expected_success:
+                raise
+            return None
+        if not expected_success:
+            self.fail("the connection unexpectedly succeeded")
+        return connection
+
+    def test_local_name_refuses_non_private_material_before_connecting(
+        self,
+    ) -> None:
+        root = self.make_root()
+        home = root / "home"
+        server = self.start_server(lambda request: None)
+        self.write_local(
+            home,
+            address="localhost",
+            port=server.port,
+            endpoint_mode=0o644,
+            home_mode=0o755,
+        )
+        with self.assertRaises(sdk.RefusedLocalAccessFailure) as context:
+            sdk.connect(engine_home=home)
+        error = context.exception
+        self.assertIn("private", error.message.lower())
+        self.assertIn("refus", error.message.lower())
+        self.assert_secret_absent(LOCAL_CREDENTIAL, error)
+        self.assert_no_connections(server)
+
+    def test_local_name_confirms_the_listener_before_sending_the_credential(
+        self,
+    ) -> None:
+        root = self.make_root()
+        scenarios = (
+            (
+                "other-daemon",
+                lambda request: _json_response(
+                    200, _handshake_payload("0" * 24)
+                ),
+            ),
+            (
+                "not-the-daemon",
+                lambda request: _json_response(
+                    404, _error_payload("malformed_request", "not here")
+                ),
+            ),
+        )
+        for index, (label, responder) in enumerate(scenarios):
+            with self.subTest(listener=label):
+                home = root / f"home-{index}"
+                server = self.start_server(responder)
+                self.write_local(
+                    home, address="localhost", port=server.port
+                )
+                with self.assertRaises(
+                    sdk.DaemonUnavailableFailure
+                ) as context:
+                    sdk.connect(engine_home=home)
+                error = context.exception
+                self.assertEqual(
+                    error.category, sdk.FailureCategory.DAEMON_UNAVAILABLE
+                )
+                self.assertNotIsInstance(error, sdk.RefusedLocalAccessFailure)
+                self.assertEqual(len(server.requests), 1)
+                request = server.requests[0]
+                self.assertNotIn("authorization", request["headers"])
+                self.assertNotIn(
+                    LOCAL_CREDENTIAL, request["raw"].decode("iso-8859-1")
+                )
+                self.assert_secret_absent(LOCAL_CREDENTIAL, error)
+
+    def test_local_name_silent_listener_fails_within_the_bounded_wait(
+        self,
+    ) -> None:
+        root = self.make_root()
+        home = root / "home"
+        server = self.start_server(lambda request: None)
+        self.write_local(home, address="localhost", port=server.port)
+
+        started = time.monotonic()
+        with self.assertRaises(sdk.DaemonUnavailableFailure) as context:
+            sdk.connect(engine_home=home, timeout=0.25)
+        elapsed = time.monotonic() - started
+
+        self.assertEqual(
+            context.exception.category, sdk.FailureCategory.DAEMON_UNAVAILABLE
+        )
+        self.assertLess(elapsed, 2.0)
+        self.assertGreaterEqual(server.connections, 1)
+        self.assertIn("did not answer", context.exception.message.lower())
+        self.assert_secret_absent(LOCAL_CREDENTIAL, context.exception)
+        for request in server.requests:
+            self.assertNotIn(
+                LOCAL_CREDENTIAL, request["raw"].decode("iso-8859-1")
+            )
+
+    def test_local_name_with_nothing_listening_reports_unavailable_without_starting_one(
+        self,
+    ) -> None:
+        root = self.make_root()
+        home = root / "home"
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            probe.bind(("127.0.0.1", 0))
+            free_port = probe.getsockname()[1]
+        finally:
+            probe.close()
+        self.write_local(home, address="empty.local", port=free_port)
+
+        started = time.monotonic()
+        with _name_resolves_to(
+            "empty.local", [(socket.AF_INET, "127.0.0.1")]
+        ), mock.patch.object(
+            subprocess, "Popen", side_effect=AssertionError("started a process")
+        ), mock.patch.object(
+            subprocess, "run", side_effect=AssertionError("started a process")
+        ), mock.patch.object(
+            os, "system", side_effect=AssertionError("ran a command")
+        ), mock.patch.object(
+            os, "popen", side_effect=AssertionError("ran a command")
+        ):
+            with self.assertRaises(sdk.DaemonUnavailableFailure) as context:
+                sdk.connect(engine_home=home, timeout=0.5)
+        elapsed = time.monotonic() - started
+
+        error = context.exception
+        self.assertEqual(
+            error.category, sdk.FailureCategory.DAEMON_UNAVAILABLE
+        )
+        self.assertNotIsInstance(error, sdk.RefusedLocalAccessFailure)
+        self.assertLess(elapsed, 2.0)
+        self.assertIn("unavailable", error.message.lower())
+        self.assertIn("does not start a daemon", error.message)
+        self.assert_secret_absent(LOCAL_CREDENTIAL, error)
 
     def test_missing_or_unusable_local_material_reports_unavailable(self) -> None:
         root = self.make_root()

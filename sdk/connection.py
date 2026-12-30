@@ -1,10 +1,14 @@
 """Establish an authorized connection to a local or a remote Forgel daemon.
 
 Same-machine access needs nothing configured by the caller: the daemon records
-its loopback interface and its per-user local credential in the engine home,
-and the library uses them automatically only when they are private to the
-current operating-system user and name a loopback address. The listener is
-confirmed with the contract's handshake before the credential is ever sent.
+its local interface and its per-user local credential in the engine home, and
+the library uses them automatically only when they are private to the current
+operating-system user and name an address on this machine, either directly or
+through a local name that resolves only to addresses on this machine. Only
+addresses on this machine are ever contacted; a recorded interface that cannot
+be shown to belong only to this machine is refused before anything is
+contacted. The listener is confirmed with the contract's handshake before the
+credential is ever sent.
 
 Remote access is explicit: the caller supplies the daemon's protected-channel
 address behind its TLS-terminating reverse proxy and an access token. The peer
@@ -485,11 +489,53 @@ def _private_state(path: Path, label: str) -> tuple[str, str]:
     )
 
 
-def _is_loopback(address: str) -> bool:
+def _address_on_this_machine(address: str, scope_id: int = 0) -> bool:
+    """Whether an address belongs to this machine."""
+
     try:
-        return ipaddress.ip_address(address).is_loopback
+        parsed = ipaddress.ip_address(address.split("%", 1)[0])
     except ValueError:
         return False
+    if parsed.is_loopback:
+        return True
+    if parsed.is_unspecified or parsed.is_multicast:
+        return False
+    family = socket.AF_INET6 if parsed.version == 6 else socket.AF_INET
+    probe = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        if family == socket.AF_INET6:
+            probe.bind((address, 0, 0, scope_id))
+        else:
+            probe.bind((address, 0))
+    except (OSError, ValueError):
+        return False
+    finally:
+        probe.close()
+    return True
+
+
+def _usable_local_host(address: str) -> bool:
+    """Whether a recorded local interface is a usable address or host name."""
+
+    if not address:
+        return False
+    return not any(
+        character.isspace()
+        or ord(character) < 32
+        or ord(character) == 127
+        or character in "/\\"
+        for character in address
+    )
+
+
+def _not_local_failure(
+    endpoint_path: Path, address: str
+) -> RefusedLocalAccessFailure:
+    return RefusedLocalAccessFailure(
+        f"the daemon is unavailable: the local daemon interface record at "
+        f"{endpoint_path} names the address {address!r}, which is not local to "
+        "the machine; the connection is refused"
+    )
 
 
 def _read_local_access(home: Path) -> tuple[str, int, str]:
@@ -532,11 +578,8 @@ def _read_local_access(home: Path) -> tuple[str, int, str]:
         )
     raw_address = record.get("address")
     address = raw_address if isinstance(raw_address, str) else ""
-    if not _is_loopback(address):
-        raise RefusedLocalAccessFailure(
-            f"the local daemon interface record at {endpoint_path} names the "
-            f"non-loopback address {address!r}; refusing to connect"
-        )
+    if not _usable_local_host(address):
+        raise _not_local_failure(endpoint_path, address)
     port = record.get("port")
     if (
         isinstance(port, bool)
@@ -704,6 +747,14 @@ def _remaining(deadline: float) -> float:
     return remaining
 
 
+def _is_link_local_target(target: Any) -> bool:
+    try:
+        address = str(target[4][0]).split("%", 1)[0]
+        return ipaddress.ip_address(address).is_link_local
+    except (ValueError, IndexError):
+        return False
+
+
 def _resolve(host: str, port: int, deadline: float) -> list[Any]:
     outcome: dict[str, Any] = {}
     finished = threading.Event()
@@ -726,11 +777,12 @@ def _resolve(host: str, port: int, deadline: float) -> list[Any]:
         raise TimeoutError("the address did not resolve within the bounded wait")
     if "error" in outcome:
         raise outcome["error"]
-    return outcome["targets"]
+    targets = list(outcome["targets"])
+    targets.sort(key=_is_link_local_target)
+    return targets
 
 
-def _open_tcp(host: str, port: int, deadline: float) -> socket.socket:
-    targets = _resolve(host, port, deadline)
+def _connect_targets(targets: list[Any], deadline: float) -> socket.socket:
     last_error: OSError | None = None
     for family, socktype, protocol, _name, address in targets:
         remaining = _remaining(deadline)
@@ -749,6 +801,28 @@ def _open_tcp(host: str, port: int, deadline: float) -> socket.socket:
     if last_error is not None:
         raise last_error
     raise OSError("the address resolves to no usable destination")
+
+
+def _open_tcp(host: str, port: int, deadline: float) -> socket.socket:
+    return _connect_targets(_resolve(host, port, deadline), deadline)
+
+
+def _local_targets(
+    host: str, port: int, deadline: float, endpoint_path: Path
+) -> list[Any]:
+    """Resolve a recorded local interface to addresses on this machine only."""
+
+    try:
+        targets = _resolve(host, port, deadline)
+    except (OSError, TimeoutError, ValueError, UnicodeError):
+        raise _not_local_failure(endpoint_path, host) from None
+    if not targets:
+        raise _not_local_failure(endpoint_path, host)
+    for _family, _socktype, _protocol, _name, address in targets:
+        scope_id = int(address[3]) if len(address) > 3 else 0
+        if not _address_on_this_machine(str(address[0]), scope_id):
+            raise _not_local_failure(endpoint_path, host)
+    return targets
 
 
 def _recv(sock: socket.socket, deadline: float | None) -> bytes:
@@ -1111,12 +1185,15 @@ def _establish_local(
     address, port, credential = _read_local_access(home)
     expected_instance = _home_instance(home)
     deadline = time.monotonic() + timeout
+    targets = _local_targets(address, port, deadline, home / ENDPOINT_FILE)
     host_header = _format_host_header(address, port, 80)
     base_url = _format_base_url("http", address, port, 80)
     sock: socket.socket | None = None
+    connected_address = address
     try:
         try:
-            sock = _open_tcp(address, port, deadline)
+            sock = _connect_targets(targets, deadline)
+            connected_address = sock.getpeername()[0]
             _send_request(sock, host_header, {}, deadline)
             status, _headers, body = _read_http_response(sock, deadline)
         except (TimeoutError, socket.timeout):
@@ -1160,7 +1237,7 @@ def _establish_local(
         engine_home=home,
         instance=instance,
         api_version=api_version,
-        host=address,
+        host=connected_address,
         port=port,
         host_header=host_header,
         scheme="http",
