@@ -489,6 +489,30 @@ class LocalConnectionTests(_ConnectionTestCase):
 
         self.assertEqual(connection.mode, "local")
 
+    def test_refuses_non_loopback_recorded_address_without_connecting(self) -> None:
+        root = self.make_root()
+        for index, address in enumerate(
+            ("0.0.0.0", "192.0.2.10", "", "bad/host")
+        ):
+            with self.subTest(address=address):
+                home = root / f"home-{index}"
+                server = self.start_server(lambda request: None)
+                self.write_local(home, address=address, port=server.port)
+                with self.assertRaises(
+                    sdk.RefusedLocalAccessFailure
+                ) as context:
+                    sdk.connect(engine_home=home)
+                error = context.exception
+                self.assertEqual(
+                    error.category, sdk.FailureCategory.REFUSED_LOCAL_ACCESS
+                )
+                self.assertIsInstance(error, sdk.DaemonUnavailableFailure)
+                self.assertIn("not local to the machine", error.message.lower())
+                self.assertIn("unavailable", error.message.lower())
+                self.assertIn("refus", error.message.lower())
+                self.assert_secret_absent(LOCAL_CREDENTIAL, error)
+                self.assert_no_connections(server)
+
     def test_connects_to_local_daemon_recorded_under_a_local_name(self) -> None:
         root = self.make_root()
         home = root / "home"
@@ -541,32 +565,6 @@ class LocalConnectionTests(_ConnectionTestCase):
         self.assertEqual(connection.api_version, 1)
         self.assertLess(elapsed, 2.0)
         self.assertEqual(len(server.requests), 1)
-
-    def test_refuses_recorded_address_not_local_to_the_machine_without_connecting(
-        self,
-    ) -> None:
-        root = self.make_root()
-        for index, address in enumerate(
-            ("0.0.0.0", "192.0.2.10", "", "bad/host")
-        ):
-            with self.subTest(address=address):
-                home = root / f"home-{index}"
-                server = self.start_server(lambda request: None)
-                self.write_local(home, address=address, port=server.port)
-                with self.assertRaises(
-                    sdk.RefusedLocalAccessFailure
-                ) as context:
-                    sdk.connect(engine_home=home)
-                error = context.exception
-                self.assertEqual(
-                    error.category, sdk.FailureCategory.REFUSED_LOCAL_ACCESS
-                )
-                self.assertIsInstance(error, sdk.DaemonUnavailableFailure)
-                self.assertIn("not local to the machine", error.message.lower())
-                self.assertIn("unavailable", error.message.lower())
-                self.assertIn("refus", error.message.lower())
-                self.assert_secret_absent(LOCAL_CREDENTIAL, error)
-                self.assert_no_connections(server)
 
     def test_refuses_name_resolving_outside_the_machine_before_connecting(
         self,
