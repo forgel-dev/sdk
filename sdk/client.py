@@ -224,6 +224,56 @@ OPERATIONS: dict[str, Operation] = {
             ("paused", "session", "project"),
         ),
         _operation(
+            "settings-list",
+            (("project", "string"), ("session", "string")),
+            ("project", "settings"),
+        ),
+        _operation(
+            "settings-state",
+            (("project", "string"), ("session", "string")),
+            ("configured", "missing", "requirements", "project"),
+        ),
+        _operation(
+            "settings-get",
+            (
+                ("key", "string", True),
+                ("project", "string"),
+                ("session", "string"),
+            ),
+            ("project", "setting"),
+        ),
+        _operation(
+            "settings-set",
+            (
+                ("key", "string", True),
+                ("value", "string", True),
+                ("project", "string"),
+                ("session", "string"),
+            ),
+            (
+                "changed",
+                "removed",
+                "restart_required",
+                "setting",
+                "project",
+            ),
+        ),
+        _operation(
+            "settings-unset",
+            (
+                ("key", "string", True),
+                ("project", "string"),
+                ("session", "string"),
+            ),
+            (
+                "changed",
+                "removed",
+                "restart_required",
+                "setting",
+                "project",
+            ),
+        ),
+        _operation(
             "command",
             (("argv", "strings", True),),
             ("exit_code",),
@@ -1503,6 +1553,77 @@ class Client:
         return self.call(
             "resume",
             _collect(project=project, session=session),
+            api_version=api_version,
+        )
+
+    def settings_list(
+        self,
+        *,
+        project: Any = _UNSET,
+        session: Any = _UNSET,
+        api_version: Any = None,
+    ) -> OperationResult:
+        return self.call(
+            "settings-list",
+            _collect(project=project, session=session),
+            api_version=api_version,
+        )
+
+    def settings_state(
+        self,
+        *,
+        project: Any = _UNSET,
+        session: Any = _UNSET,
+        api_version: Any = None,
+    ) -> OperationResult:
+        return self.call(
+            "settings-state",
+            _collect(project=project, session=session),
+            api_version=api_version,
+        )
+
+    def settings_get(
+        self,
+        *,
+        key: Any = _UNSET,
+        project: Any = _UNSET,
+        session: Any = _UNSET,
+        api_version: Any = None,
+    ) -> OperationResult:
+        return self.call(
+            "settings-get",
+            _collect(key=key, project=project, session=session),
+            api_version=api_version,
+        )
+
+    def settings_set(
+        self,
+        *,
+        key: Any = _UNSET,
+        value: Any = _UNSET,
+        project: Any = _UNSET,
+        session: Any = _UNSET,
+        api_version: Any = None,
+    ) -> OperationResult:
+        return self.call(
+            "settings-set",
+            _collect(
+                key=key, value=value, project=project, session=session
+            ),
+            api_version=api_version,
+        )
+
+    def settings_unset(
+        self,
+        *,
+        key: Any = _UNSET,
+        project: Any = _UNSET,
+        session: Any = _UNSET,
+        api_version: Any = None,
+    ) -> OperationResult:
+        return self.call(
+            "settings-unset",
+            _collect(key=key, project=project, session=session),
             api_version=api_version,
         )
 

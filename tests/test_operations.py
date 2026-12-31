@@ -165,6 +165,57 @@ DOCUMENTED_OPERATIONS = {
         ],
         "result_fields": ["paused", "session", "project"],
     },
+    "settings-list": {
+        "parameters": [
+            ("project", "string", False),
+            ("session", "string", False),
+        ],
+        "result_fields": ["project", "settings"],
+    },
+    "settings-state": {
+        "parameters": [
+            ("project", "string", False),
+            ("session", "string", False),
+        ],
+        "result_fields": ["configured", "missing", "requirements", "project"],
+    },
+    "settings-get": {
+        "parameters": [
+            ("key", "string", True),
+            ("project", "string", False),
+            ("session", "string", False),
+        ],
+        "result_fields": ["project", "setting"],
+    },
+    "settings-set": {
+        "parameters": [
+            ("key", "string", True),
+            ("value", "string", True),
+            ("project", "string", False),
+            ("session", "string", False),
+        ],
+        "result_fields": [
+            "changed",
+            "removed",
+            "restart_required",
+            "setting",
+            "project",
+        ],
+    },
+    "settings-unset": {
+        "parameters": [
+            ("key", "string", True),
+            ("project", "string", False),
+            ("session", "string", False),
+        ],
+        "result_fields": [
+            "changed",
+            "removed",
+            "restart_required",
+            "setting",
+            "project",
+        ],
+    },
     "command": {
         "parameters": [("argv", "strings", True)],
         "result_fields": ["exit_code"],

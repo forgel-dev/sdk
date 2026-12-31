@@ -68,6 +68,10 @@ token:
 - It never starts, stops, restarts, reconfigures or reports on the daemon. If
   nothing accepts a connection, or a listener does not answer as the daemon,
   the library raises a `DaemonUnavailableFailure` and starts nothing.
+- It reaches the engine's configuration only through the engine's runtime
+  settings operations. It never reads or writes configuration files, never sets
+  or changes its own process environment for the engine and never invokes the
+  engine's command line.
 - It has no runtime dependency beyond the Python standard library.
 - Every failure of a connection or an operation reaches the caller as a
   structured error, not as free-form text. The error groups and their
@@ -186,6 +190,11 @@ parameters are optional unless marked required.
 | `plan` | `client.plan(...)` | `project`, `session`, `goal`, `status` (boolean), `max_tasks` (integer), `release_class`, `dry_run` (boolean) | `project`, `plan` |
 | `pause` | `client.pause(...)` | `session` | `paused` |
 | `resume` | `client.resume(...)` | `project`, `session` | `paused`, `session`, `project` |
+| `settings-list` | `client.settings_list(...)` | `project`, `session` | `project`, `settings` |
+| `settings-state` | `client.settings_state(...)` | `project`, `session` | `configured`, `missing`, `requirements`, `project` |
+| `settings-get` | `client.settings_get(...)` | `key` (required), `project`, `session` | `project`, `setting` |
+| `settings-set` | `client.settings_set(...)` | `key` (required), `value` (required), `project`, `session` | `changed`, `removed`, `restart_required`, `setting`, `project` |
+| `settings-unset` | `client.settings_unset(...)` | `key` (required), `project`, `session` | `changed`, `removed`, `restart_required`, `setting`, `project` |
 | `command` | `client.command(...)` | `argv` (required, strings) | `exit_code` |
 
 The operation table is also available programmatically as `sdk.OPERATIONS`,
@@ -465,6 +474,94 @@ The call returns an `OperationResult` carrying the common outcome fields plus
     outcome = client.interrupt(request_id="run-1", project="alpha")
     if outcome["interrupted"]:
         print("the request will stop at its next step boundary")
+
+## Runtime settings and the configured state
+
+The library reads and changes the engine's configuration only through the
+engine's runtime settings operations. It never reads or writes configuration
+files, never sets or changes its own process environment for the engine and
+never invokes the engine's command line. The engine owns the settings catalog,
+the validation of a value, the precedence, the restart requirement and the
+secret store. The same operations, with the same parameters, outcomes and
+refusals, serve a same-machine connection and a connection to an engine on
+another machine.
+
+- `client.settings_list(...)` returns `kind` `"settings"`, `project` (an object
+  with `id` and `name`, or `None` when no project is set) and `settings`, the
+  list of catalog settings. Listing is read-only.
+- `client.settings_get(key=..., ...)` returns `kind` `"setting"`, `project` and
+  `setting`, reported exactly as the listing reports that setting. Reading is
+  read-only.
+- `client.settings_set(key=..., value=..., ...)` stores a value and returns
+  `kind` `"setting"`, `changed`, `removed`, `restart_required`, `setting` after
+  the change and `project`.
+- `client.settings_unset(key=..., ...)` removes a stored value and returns the
+  same outcome fields, with `setting` reporting the effective value and source
+  that now apply.
+- `client.settings_state(...)` reports whether the engine is configured, with
+  `kind` `"configuration"`, `configured`, `missing` (the canonical setting names
+  that must still be set) and `requirements` (one object for each of
+  `model.api_key`, `models.base_url` and `models.default` with `key`,
+  `satisfied`, `source` and `secret`), together with `project`. The engine
+  produces the report without a model call; the library never determines
+  configuredness itself.
+
+Every catalog setting is one object with these fields:
+
+| Field | Meaning |
+|---|---|
+| `key` | The canonical setting name; only this name addresses the setting in these operations. |
+| `kind` | The value type: `string`, `boolean`, `integer`, `number`, `choice` or `list`. |
+| `validation` | The validation rule the value must satisfy. |
+| `scope` | `engine` (engine-wide), `project` (one project) or `secret` (the engine's secret store). |
+| `description` | What the setting controls. |
+| `secret` | `true` when the setting is a secret. |
+| `restart` | `true` when a change applies only after the engine restarts. |
+| `aliases` | The external override names (environment variable names) the engine understands; an alias is never a setting name of these operations. |
+| `default`, `has_default` | The declared default and whether the setting declares one. |
+| `value` | The effective value; a secret's value is `********` when present and `null` when none is set. |
+| `source` | Where the effective value comes from: `environment`, `stored`, `default` or `none`. |
+| `stored`, `stored_value` | Whether a value is stored in the stored configuration or the engine secret store, and the stored value beneath the effective one. |
+| `override` | `true` when an outside value is in force above a stored value. |
+| `present` | Whether a value is present, including a secret's presence. |
+
+The precedence is an outside value over a stored value over the declared
+default. A setting reports the source of its effective value, so an outside
+value in force is visible to the caller: `value` is that outside value,
+`source` is `environment`, and `stored_value` shows the stored value beneath
+it. Setting a value reports the resulting effective state, with
+`restart_required` true when the change applies only after the engine restarts
+and the outcome text saying so. Removing a stored value reports what now
+applies — the overriding outside value or the declared default — with the same
+restart notice; whether removing a value that is not stored succeeds or fails
+is the engine's answer, delivered unchanged.
+
+Secrets are never disclosed by the library. A secret setting's value appears
+only in the masked form the engine reports, both in the listing and when
+reading one setting. A secret value supplied when setting a setting travels to
+the engine and is never repeated in the returned outcome, in any error or in
+the textual representation of any result, error or library object; the library
+never reconstructs, stores or caches it.
+
+A setting key or a value the engine refuses raises `InvalidParametersError`
+carrying the engine's message unchanged and every attached field — the
+`setting`, the `reason` and, where the engine names it, the `parameter` — and
+changes nothing. A settings call made when no engine answers raises
+`DaemonUnavailableFailure` and starts nothing.
+
+Example:
+
+    listed = client.settings_list(project="alpha")
+    for setting in listed.settings:
+        print(setting["key"], setting["value"], setting["source"],
+              setting["description"])
+
+    outcome = client.settings_set(key="models.default", value="gpt-4o")
+    print(outcome.changed, outcome.restart_required, outcome.setting["source"])
+
+    state = client.settings_state(project="alpha")
+    if not state.configured:
+        print("the engine is not configured; set", ", ".join(state.missing))
 
 ## Live work-event feed
 
